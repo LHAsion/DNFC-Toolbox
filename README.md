@@ -80,28 +80,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -OutputDir '.\di
 
 ### DPS
 
-`DnfcLiveDamage.exe` 由管理员主程序作为子进程启动，并通过环境变量把类型缓存路径指向本程序数据目录。它读取 `DNFC` 游戏进程中的 IL2CPP 战斗统计对象，本身只调用 `VirtualQueryEx` 和 `ReadProcessMemory`，不写游戏内存。
-
-为遵守游戏规则，输出副本在构建时会禁用后端的 `ReadRoomState`：该方法在访问游戏内存前直接返回，因此不会读取或枚举当前房间的怪物列表。客户端也会丢弃后端可能返回的 `monsterCount`、`hasMonsters` 和 `roomStateKnown`。战斗计时不再因房间怪物列表而暂停，仅使用只读战斗伤害数据计算 DPS。
-
-`DnfCacheWarmer.exe` 使用相同的只读权限并行定位类型与对象实例，并生成绑定当前 DNFC PID 与进程启动时间的 `backend-types.json`：
-
-- 一次扫描匹配全部类名，优先检查实际所在的低地址区；缺少核心项时才回退扫描其余私有内存。
-- 按内存顺序收集类引用并调用原 `LooksLikeNamedClass` 校验，再分段并行查找和校验对象实例。
-- 通过原 `TrySaveTypeCache` 写出与后端完全兼容、绑定 DNFC PID 和进程启动时间的 `backend-types.json`。
-- 同一游戏进程再次启动时直接命中缓存（实测约 0.1 秒）；新游戏进程首次定位实测约 7 秒。
-
-界面会同步显示预扫描阶段；未运行 DNFC 时显示“等待游戏启动”，不再一直伪装为“正在连接”。程序调用：
-
-- `GET /api/state`：读取 `totalDamage`、`trackedDamage`、`elapsedSec`、`dps` 及 `players[]`；房间怪物字段会在客户端被屏蔽。
-- `POST /api/reset`：把当前累计伤害设为新基线，清零有效时间和追踪伤害。
-- `POST /api/shutdown`：程序退出时只关闭由本程序启动的后端。
-
-界面大号 DPS 使用后端给出的全队 `dps`；个人排行直接使用各玩家 `totalDamage`。悬浮窗按玩家累计伤害排序显示前四名。悬浮窗初始位置读取 `DNFC` 客户区的左上角和分辨率，以客户区左上角为原点，水平偏移为宽度的 `0.3%`、纵向偏移为高度的 `20%`；游戏分辨率或窗口位置变化后自动重新锚定，手动拖动后则保留用户位置。该功能针对当前 `DNFC` 客户端的 IL2CPP 游戏数据结构；游戏更新导致类型或偏移变化时，需要同步更新 `DnfcLiveDamage.exe`。
-
-城镇与大厅中，后端状态为 `waiting`、计时为 `idle` 且没有战斗伤害时，DPS 界面与悬浮窗会自动关闭；进入副本并出现 `live`/`active`、运行中计时或有效伤害后，悬浮窗自动恢复。状态探测只使用上述战斗状态字段，不读取房间怪物列表。后端保持轻量运行以检测进入副本，手动按 F12 仍可停用整个自动监控。
-
-关闭 DPS 后，界面会停止 350 ms 状态轮询、隐藏悬浮窗，并向本机 DPS 后端发送关闭请求；若缓存预热助手仍在运行也会一并终止。重新开启时先清理旧的停止状态，再自动执行缓存校验并重新连接只读后端。该开关只影响 DPS 采集，不会关闭 DNFC 游戏进程或连发功能。
+- 仅使用只读接口（`VirtualQueryEx`、`ReadProcessMemory`）读取战斗统计数据，不写入游戏内存、不修改游戏数据。
+- 构建副本已屏蔽房间怪物列表读取，客户端同时丢弃 `monsterCount`、`hasMonsters` 与 `roomStateKnown`。
+- 通过 `warmer\DnfCacheWarmer.exe` 自动生成并复用类型缓存 `backend-types.json`（绑定当前游戏 PID 与启动时间）。
+- 城镇自动待机隐藏悬浮窗，进入副本自动显示；悬浮窗默认锚定在 `DNFC` 客户区左上角 `(0.3%, 20%)`，仅在游戏画面未被遮挡时显示，拖动后保留自定义位置。
+- 可随时通过自定义热键（默认 `F12`）或按钮开关 DPS 采集，不影响游戏进程或连发功能。
 
 ## 开源协议与免责声明
 
