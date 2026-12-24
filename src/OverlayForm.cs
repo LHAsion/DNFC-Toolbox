@@ -551,13 +551,13 @@ namespace Dnfclf
                 float valueRight = row.Right - TextHorizontalPadding;
                 RectangleF valueRect = new RectangleF(
                     valueRight - valueWidth - 2f,
-                    row.Top,
+                    row.Top - 2.5f,
                     valueWidth + 2f,
                     row.Height);
                 float nameLeft = row.Left + TextHorizontalPadding;
                 float nameWidth = Math.Max(
                     0f, valueRect.Left - NameValueGap - nameLeft);
-                RectangleF nameRect = new RectangleF(nameLeft, row.Top, nameWidth, row.Height);
+                RectangleF nameRect = new RectangleF(nameLeft, row.Top - 0.5f, nameWidth, row.Height);
 
                 RectangleF shadowValueRect = valueRect;
                 shadowValueRect.Y += 1f;

@@ -10,7 +10,7 @@ namespace Dnfclf
 {
     public sealed class MainForm : Form
     {
-        private const string AppVersion = "1.0.1";
+        private const string AppVersion = "1.0.2";
         private static readonly Color CanvasColor = Color.FromArgb(244, 247, 251);
         private static readonly Color CardColor = Color.White;
         private static readonly Color TextColor = Color.FromArgb(28, 38, 58);
@@ -30,6 +30,8 @@ namespace Dnfclf
         private string hotkeyPendingText;
         private readonly CurrentJobReader jobReader;
         private readonly DpsOverlayForm overlay;
+        private readonly StatusToastForm statusToast;
+        private bool uiInitialized;
         private enum HotkeyCaptureTarget
         {
             None,
@@ -175,6 +177,7 @@ namespace Dnfclf
             repeater = new RepeaterEngine();
             dpsBackend = new DpsBackendClient();
             overlay = new DpsOverlayForm();
+            statusToast = new StatusToastForm();
             trayMenu = new ContextMenuStrip();
             applicationIcon = LoadApplicationIcon();
             Icon = applicationIcon;
@@ -224,6 +227,7 @@ namespace Dnfclf
             LoadBindingGrid();
             ApplyDpsState(currentState);
             ApplyRepeaterEnabled(settings.Current.Enabled);
+            uiInitialized = true;
 
             dpsTimer.Interval = 350;
             dpsTimer.Tick += OnDpsTimerTick;
@@ -485,20 +489,37 @@ namespace Dnfclf
             lblHotkeyTitle.Location = new Point(20, 13);
             hotkeyBar.Controls.Add(lblHotkeyTitle);
 
-            Panel hotkeyRight = new Panel();
+            TableLayoutPanel hotkeyRight = new TableLayoutPanel();
             hotkeyRight.Dock = DockStyle.Right;
-            hotkeyRight.Width = 196;
+            hotkeyRight.AutoSize = true;
+            hotkeyRight.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            hotkeyRight.ColumnCount = 2;
+            hotkeyRight.RowCount = 1;
             hotkeyRight.Padding = new Padding(0, 7, 0, 7);
+            hotkeyRight.Margin = Padding.Empty;
+            hotkeyRight.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            hotkeyRight.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 196f));
+            hotkeyRight.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            Label lblHotkeyHint = new Label();
+            lblHotkeyHint.Text = "点击可自定义按键";
+            lblHotkeyHint.AutoSize = true;
+            lblHotkeyHint.Anchor = AnchorStyles.Right;
+            lblHotkeyHint.Font = new Font("Microsoft YaHei UI", 8.5f);
+            lblHotkeyHint.ForeColor = MutedColor;
+            lblHotkeyHint.Margin = new Padding(0, 0, 10, 0);
 
             button = new Button();
             button.Dock = DockStyle.Fill;
+            button.Margin = Padding.Empty;
             button.FlatStyle = FlatStyle.Flat;
             button.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             button.Cursor = Cursors.Hand;
             button.TabStop = false;
             button.Click += onClick;
             ApplyHotkeyButtonIdleStyle(button, initialText);
-            hotkeyRight.Controls.Add(button);
+            hotkeyRight.Controls.Add(lblHotkeyHint, 0, 0);
+            hotkeyRight.Controls.Add(button, 1, 0);
             hotkeyBar.Controls.Add(hotkeyRight);
             return hotkeyBar;
         }
@@ -1638,6 +1659,7 @@ namespace Dnfclf
                 dpsBackend.Enable();
                 UpdateDpsControls();
                 ApplyDpsState(DpsState.Offline("正在开启 DPS 采集…"));
+                ShowToggleToast("DPS 已开启", true);
                 dpsTimer.Start();
                 StartBackendEnsure();
                 return;
@@ -1649,6 +1671,7 @@ namespace Dnfclf
             dpsTimer.Stop();
             UpdateDpsControls();
             overlay.Hide();
+            ShowToggleToast("DPS 已关闭", false);
             ApplyDpsState(DpsState.Disabled("DPS 已关闭，正在停止采集后端…"));
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2178,16 +2201,32 @@ namespace Dnfclf
             ApplyRepeaterEnabled(chkRepeaterEnabled.Checked);
         }
 
+        private void ShowToggleToast(string text, bool isEnabled)
+        {
+            if (statusToast == null || statusToast.IsDisposed)
+                return;
+            int gamePid = currentState != null ? currentState.processId : 0;
+            if (gamePid <= 0 && currentCharacter != null)
+                gamePid = currentCharacter.ProcessId;
+            if (gamePid <= 0)
+                return;
+            Rectangle viewport;
+            if (DpsGameViewport.TryResolve(gamePid, out viewport))
+                statusToast.ShowToast(text, isEnabled, viewport);
+        }
+
         private void ApplyRepeaterEnabled(bool requested)
         {
-            if (!repeater.SetEnabled(requested))
+            bool succeeded = repeater.SetEnabled(requested);
+            if (!succeeded)
             {
                 loadingUi = true;
                 chkRepeaterEnabled.Checked = false;
                 loadingUi = false;
                 SetStatus("连发无法启用：" + repeater.GetStatus().LastError);
             }
-            settings.Current.Enabled = chkRepeaterEnabled.Checked;
+            bool actualEnabled = chkRepeaterEnabled.Checked;
+            settings.Current.Enabled = actualEnabled;
             try
             {
                 settings.Save();
@@ -2197,6 +2236,8 @@ namespace Dnfclf
                 SetStatus("保存连发开关失败：" + ex.Message);
             }
             UpdateRepeaterSummary();
+            if (uiInitialized && (succeeded || !actualEnabled))
+                ShowToggleToast(actualEnabled ? "连发已开启" : "连发已关闭", actualEnabled);
         }
 
         private void ToggleRepeaterFromHotkey()
@@ -2455,6 +2496,8 @@ namespace Dnfclf
             hotkeyCaptureTimer.Stop();
             hotkeyFeedbackTimer.Stop();
             overlay.Hide();
+            if (statusToast != null && !statusToast.IsDisposed)
+                statusToast.Hide();
             trayIcon.Visible = false;
             trayIcon.DoubleClick -= OnTrayShow;
             trayIcon.Dispose();
@@ -2465,6 +2508,8 @@ namespace Dnfclf
             dpsBackend.CacheProgress -= OnDpsCacheProgress;
             dpsBackend.Dispose();
             overlay.Dispose();
+            if (statusToast != null && !statusToast.IsDisposed)
+                statusToast.Dispose();
         }
 
         private static Icon LoadApplicationIcon()

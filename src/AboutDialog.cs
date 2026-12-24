@@ -35,7 +35,7 @@ namespace Dnfclf
             header.Controls.Add(title);
 
             Label meta = new Label();
-            meta.Text = "版本 " + (version ?? "1.0.1") + "  ·  开源协议：MIT License";
+            meta.Text = "版本 " + (version ?? "1.0.2") + "  ·  开源协议：MIT License";
             meta.Font = new Font("Microsoft YaHei UI", 9f);
             meta.ForeColor = Color.FromArgb(157, 173, 201);
             meta.AutoSize = true;
