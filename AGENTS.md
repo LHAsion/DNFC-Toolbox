@@ -11,8 +11,9 @@
 
 ## 只读与游戏规则约束
 
-- 不得修改游戏数据、写入游戏进程内存、发送伪造游戏封包或调用会改变游戏状态的方法。
-- 读取游戏进程时只允许使用 `VirtualQueryEx` 和 `ReadProcessMemory` 等只读接口。
+- **仅允许只读内存读取**：读取游戏进程时只允许使用 `VirtualQueryEx`、`ReadProcessMemory` 等只读接口，进程打开权限仅限 `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION`。
+- **严禁任何违规修改操作**：不得更改游戏进程、写入游戏进程内存、修改游戏数据、发送/伪造/篡改游戏封包、注入代码/DLL、Hook 游戏函数或调用会改变游戏状态的方法。
+- **无法实现时必须告知触发规则**：若某项需求或功能因上述规则无法实现，必须直接拒绝并明确告知用户具体触发了哪一条规则及原因，不得静默跳过或尝试绕过。
 - 不得恢复当前房间怪物列表读取或枚举。`ReadRoomState` 仅在发布副本构建时屏蔽，客户端同时丢弃 `roomStateKnown`、`hasMonsters`、`monsterCount`。
 - 调试或迁移时不得关闭、重启或修改 `DNFC` 游戏进程；只可管理 `DNFCLF` 和其后端辅助进程。
 - 不要提交、覆盖或替换项目原始 `backend\DnfcLiveDamage.exe` 的怪物屏蔽逻辑。

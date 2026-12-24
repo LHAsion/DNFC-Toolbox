@@ -38,6 +38,8 @@ namespace Dnfclf
         public bool InputReady { get; set; }
         public string InputSource { get; set; }
         public int BindingCount { get; set; }
+        public int ActiveBindingCount { get; set; }
+        public int CurrentJobId { get; set; }
         public long PulseCount { get; set; }
         public string LastError { get; set; }
     }
@@ -50,12 +52,19 @@ namespace Dnfclf
         {
             public KeySpec Key;
             public int IntervalMs;
+            public HashSet<int> Jobs;
             public bool PhysicallyDown;
             public bool InjectedDown;
             public double PressedAtMs;
             public double LastActivityMs;
             public double NextDownMs;
             public double ReleaseAtMs;
+
+            public bool MatchesJob(int jobId)
+            {
+                return Jobs == null || Jobs.Count == 0 ||
+                    (jobId >= 0 && Jobs.Contains(jobId));
+            }
         }
 
         private readonly object gate = new object();
@@ -72,6 +81,7 @@ namespace Dnfclf
         private bool inputReady;
         private bool enabled;
         private bool initialized;
+        private int currentJobId = -1;
         private string inputSource = "未启动";
         private string lastError = string.Empty;
         private long pulseCount;
@@ -156,6 +166,14 @@ namespace Dnfclf
                 status.InputReady = inputReady;
                 status.InputSource = inputSource;
                 status.BindingCount = bindings.Count;
+                int activeCount = 0;
+                for (int i = 0; i < bindings.Count; i++)
+                {
+                    if (bindings[i].MatchesJob(currentJobId))
+                        activeCount++;
+                }
+                status.ActiveBindingCount = activeCount;
+                status.CurrentJobId = currentJobId;
                 status.PulseCount = Interlocked.Read(ref pulseCount);
                 status.LastError = lastError;
                 return status;
@@ -181,6 +199,35 @@ namespace Dnfclf
             return true;
         }
 
+        public void SetCurrentJob(int jobId)
+        {
+            int normalized = JobCatalog.IsValid(jobId) ? jobId : -1;
+            bool changed = false;
+            lock (gate)
+            {
+                if (currentJobId == normalized)
+                    return;
+                currentJobId = normalized;
+                changed = true;
+                for (int i = 0; i < bindings.Count; i++)
+                {
+                    ActiveBinding binding = bindings[i];
+                    if (binding.MatchesJob(currentJobId))
+                        continue;
+                    if (binding.InjectedDown)
+                    {
+                        inputSink.SendUp(binding.Key);
+                        binding.InjectedDown = false;
+                    }
+                    binding.PhysicallyDown = false;
+                    binding.NextDownMs = 0;
+                    binding.ReleaseAtMs = 0;
+                }
+            }
+            if (changed)
+                wake.Set();
+        }
+
         public void UpdateBindings(IEnumerable<BindingConfig> nextBindings)
         {
             List<ActiveBinding> rebuilt = new List<ActiveBinding>();
@@ -195,6 +242,9 @@ namespace Dnfclf
                     ActiveBinding active = new ActiveBinding();
                     active.Key = spec;
                     active.IntervalMs = AppSettings.ClampInterval(item.IntervalMs);
+                    List<int> normalizedJobs = JobCatalog.NormalizeJobs(item.Jobs);
+                    if (normalizedJobs.Count > 0)
+                        active.Jobs = new HashSet<int>(normalizedJobs);
                     rebuilt.Add(active);
                 }
             }
@@ -247,6 +297,15 @@ namespace Dnfclf
                     ActiveBinding binding = bindings[i];
                     if (!binding.Key.MatchesPhysical(vk, scan, extended))
                         continue;
+                    if (!binding.MatchesJob(currentJobId))
+                    {
+                        if (!down && binding.PhysicallyDown)
+                        {
+                            binding.PhysicallyDown = false;
+                            changed = true;
+                        }
+                        continue;
+                    }
                     binding.LastActivityMs = now;
                     if (down)
                     {
@@ -328,6 +387,16 @@ namespace Dnfclf
                         for (int i = 0; i < bindings.Count; i++)
                         {
                             ActiveBinding binding = bindings[i];
+                            if (!binding.MatchesJob(currentJobId))
+                            {
+                                if (binding.InjectedDown)
+                                {
+                                    inputSink.SendUp(binding.Key);
+                                    binding.InjectedDown = false;
+                                }
+                                binding.PhysicallyDown = false;
+                                continue;
+                            }
                             if (!binding.PhysicallyDown)
                             {
                                 if (binding.InjectedDown)

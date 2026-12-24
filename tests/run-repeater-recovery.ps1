@@ -25,6 +25,7 @@ $references = @(
 $sources = @(
     'Models.cs',
     'DataPaths.cs',
+    'JobCatalog.cs',
     'AppSettings.cs',
     'KeyCatalog.cs',
     'NativeInput.cs',

@@ -275,6 +275,13 @@ namespace Dnfclf.CacheWarm
         {
             try
             {
+                Console.OutputEncoding = new UTF8Encoding(false);
+            }
+            catch
+            {
+            }
+            try
+            {
                 string backend = GetArgument(args, "--backend");
                 string cache = GetArgument(args, "--cache");
                 if (string.IsNullOrEmpty(backend) || string.IsNullOrEmpty(cache))

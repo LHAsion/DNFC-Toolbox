@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -9,6 +10,7 @@ namespace Dnfclf
 {
     public sealed class MainForm : Form
     {
+        private const string AppVersion = "1.0.1";
         private static readonly Color CanvasColor = Color.FromArgb(244, 247, 251);
         private static readonly Color CardColor = Color.White;
         private static readonly Color TextColor = Color.FromArgb(28, 38, 58);
@@ -20,19 +22,54 @@ namespace Dnfclf
         private readonly RepeaterEngine repeater;
         private readonly DpsBackendClient dpsBackend;
         private readonly System.Windows.Forms.Timer dpsTimer;
+        private readonly System.Windows.Forms.Timer jobTimer;
+        private readonly System.Windows.Forms.Timer hotkeyCaptureTimer;
+        private readonly System.Windows.Forms.Timer hotkeyFeedbackTimer;
+        private int hotkeyCaptureSecondsLeft;
+        private string hotkeyPendingText;
+        private readonly CurrentJobReader jobReader;
         private readonly DpsOverlayForm overlay;
-        private readonly KeySpec dpsHotkey;
-        private readonly KeySpec repeaterHotkey;
+        private enum HotkeyCaptureTarget
+        {
+            None,
+            Repeater,
+            Dps
+        }
+
+        private sealed class HotkeyBinding
+        {
+            public readonly KeySpec Key;
+            public readonly int Modifiers;
+
+            public HotkeyBinding(KeySpec key, int modifiers)
+            {
+                Key = key;
+                Modifiers = modifiers;
+            }
+        }
+
+        private KeySpec dpsHotkey;
+        private int dpsHotkeyModifiers;
+        private volatile HotkeyBinding dpsHotkeySnapshot;
+        private KeySpec repeaterHotkey;
+        private int repeaterHotkeyModifiers;
+        private volatile HotkeyBinding repeaterHotkeySnapshot;
+        private volatile HotkeyCaptureTarget capturingHotkeyTarget;
+        private readonly Font dropdownBoldFont;
+        private readonly Font dropdownNormalFont;
+        private string lastPlayerTableSignature = string.Empty;
+        private string lastOverlaySignature = string.Empty;
         private readonly Icon applicationIcon;
         private readonly NotifyIcon trayIcon;
         private readonly ContextMenuStrip trayMenu;
+        private readonly BindingEditMessageFilter bindingEditFilter;
 
-        private Label headerStatus;
+        private Label headerDpsStatus;
+        private Label headerRepeaterStatus;
         private Label lblDps;
         private Label lblTracked;
         private Label lblTotal;
         private Label lblElapsed;
-        private Label lblMonsters;
         private Label lblDpsStatus;
         private Label lblRepeaterState;
         private Label lblInputSource;
@@ -41,6 +78,8 @@ namespace Dnfclf
         private Button btnToggleDps;
         private CheckBox chkOverlay;
         private CheckBox chkRepeaterEnabled;
+        private Button btnRepeaterHotkey;
+        private Button btnDpsHotkey;
         private DataGridView gridPlayers;
         private DataGridView gridBindings;
         private Button btnAddBinding;
@@ -48,9 +87,10 @@ namespace Dnfclf
         private ToolStripStatusLabel stripAdmin;
         private ToolStripStatusLabel stripBackend;
         private ToolStripStatusLabel stripRepeater;
-        private ToolStripStatusLabel stripData;
 
         private DpsState currentState;
+        private volatile CurrentCharacterSnapshot currentCharacter = new CurrentCharacterSnapshot();
+        private int jobPolling;
         private int polling;
         private bool loadingUi;
         private int backendStarting;
@@ -62,6 +102,10 @@ namespace Dnfclf
         private bool closePromptOpen;
         private bool cleanedUp;
         private bool hiddenToTray;
+        private bool committingBindingEdit;
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
 
         public MainForm()
         {
@@ -70,8 +114,14 @@ namespace Dnfclf
             KeyCatalog.TryGet(settings.Current.DpsHotkeyKeyCode, out configuredHotkey);
             dpsHotkey = configuredHotkey ??
                 KeyCatalog.GetOrDefault(AppSettings.DefaultDpsHotkeyCode);
+            dpsHotkeyModifiers = settings.Current.DpsHotkeyModifiers;
+            dpsHotkeySnapshot = new HotkeyBinding(dpsHotkey, dpsHotkeyModifiers);
             repeaterHotkey = KeyCatalog.GetOrDefault(
-                AppSettings.DefaultRepeaterHotkeyCode);
+                settings.Current.RepeaterHotkeyKeyCode);
+            repeaterHotkeyModifiers = settings.Current.RepeaterHotkeyModifiers;
+            repeaterHotkeySnapshot = new HotkeyBinding(repeaterHotkey, repeaterHotkeyModifiers);
+            dropdownBoldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            dropdownNormalFont = new Font("Microsoft YaHei UI", 9f);
             repeater = new RepeaterEngine();
             dpsBackend = new DpsBackendClient();
             overlay = new DpsOverlayForm();
@@ -87,15 +137,19 @@ namespace Dnfclf
             trayMenu.Items.Add(exitTrayItem);
             trayIcon = new NotifyIcon();
             trayIcon.Icon = applicationIcon;
-            trayIcon.Text = "DNFCLF 连发与 DPS";
+            trayIcon.Text = "团团DNFC工具箱";
             trayIcon.ContextMenuStrip = trayMenu;
             trayIcon.DoubleClick += OnTrayShow;
             trayIcon.Visible = false;
             dpsTimer = new System.Windows.Forms.Timer();
+            jobTimer = new System.Windows.Forms.Timer();
+            hotkeyCaptureTimer = new System.Windows.Forms.Timer();
+            hotkeyFeedbackTimer = new System.Windows.Forms.Timer();
+            jobReader = new CurrentJobReader();
             currentState = DpsState.Offline("正在启动 DPS 采集…");
 
             Font = new Font("Microsoft YaHei UI", 9f);
-            Text = "DNFCLF · 连发与 DPS";
+            Text = "团团DNFC工具箱";
             BackColor = CanvasColor;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1040, 740);
@@ -122,8 +176,16 @@ namespace Dnfclf
 
             dpsTimer.Interval = 350;
             dpsTimer.Tick += OnDpsTimerTick;
+            jobTimer.Interval = 1000;
+            jobTimer.Tick += OnJobTimerTick;
+            hotkeyCaptureTimer.Interval = 1000;
+            hotkeyCaptureTimer.Tick += OnHotkeyCaptureTimerTick;
+            hotkeyFeedbackTimer.Interval = 1500;
+            hotkeyFeedbackTimer.Tick += OnHotkeyFeedbackTimerTick;
             Shown += OnFormShown;
             FormClosing += OnFormClosing;
+            bindingEditFilter = new BindingEditMessageFilter(this);
+            Application.AddMessageFilter(bindingEditFilter);
         }
 
         private void BuildUi()
@@ -137,36 +199,56 @@ namespace Dnfclf
 
         private Control BuildHeader()
         {
-            Panel header = new Panel();
+            TableLayoutPanel header = new TableLayoutPanel();
             header.Dock = DockStyle.Top;
             header.Height = 76;
             header.BackColor = HeaderColor;
             header.Padding = new Padding(24, 0, 24, 0);
+            header.ColumnCount = 5;
+            header.RowCount = 1;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
             Label title = new Label();
-            title.Text = "DNFCLF";
-            title.Font = new Font("Segoe UI", 21f, FontStyle.Bold);
+            title.Text = "团团DNFC工具箱";
+            title.Font = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold);
             title.ForeColor = Color.White;
             title.AutoSize = true;
-            title.Location = new Point(24, 11);
-            header.Controls.Add(title);
+            title.Anchor = AnchorStyles.Left;
+            title.Margin = new Padding(0);
+            header.Controls.Add(title, 0, 0);
 
-            Label subtitle = new Label();
-            subtitle.Text = "原生连发引擎  ·  只读内存 DPS 采集";
-            subtitle.Font = new Font("Microsoft YaHei UI", 9f);
-            subtitle.ForeColor = Color.FromArgb(157, 173, 201);
-            subtitle.AutoSize = true;
-            subtitle.Location = new Point(163, 28);
-            header.Controls.Add(subtitle);
+            headerDpsStatus = new Label();
+            headerDpsStatus.Text = "DPS：启动中";
+            headerDpsStatus.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            headerDpsStatus.ForeColor = Color.FromArgb(247, 202, 117);
+            headerDpsStatus.AutoSize = true;
+            headerDpsStatus.Anchor = AnchorStyles.Right;
+            headerDpsStatus.Margin = new Padding(0);
+            headerDpsStatus.Padding = new Padding(6, 2, 6, 2);
+            header.Controls.Add(headerDpsStatus, 2, 0);
 
-            headerStatus = new Label();
-            headerStatus.Text = "管理员模式";
-            headerStatus.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            headerStatus.ForeColor = Color.FromArgb(112, 225, 212);
-            headerStatus.TextAlign = ContentAlignment.MiddleRight;
-            headerStatus.Dock = DockStyle.Right;
-            headerStatus.Width = 280;
-            header.Controls.Add(headerStatus);
+            Panel divider = new Panel();
+            divider.Width = 1;
+            divider.Height = 16;
+            divider.BackColor = Color.FromArgb(62, 76, 102);
+            divider.Anchor = AnchorStyles.None;
+            divider.Margin = new Padding(14, 0, 14, 0);
+            header.Controls.Add(divider, 3, 0);
+
+            headerRepeaterStatus = new Label();
+            headerRepeaterStatus.Text = "连发：启动中";
+            headerRepeaterStatus.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            headerRepeaterStatus.ForeColor = Color.FromArgb(157, 173, 201);
+            headerRepeaterStatus.AutoSize = true;
+            headerRepeaterStatus.Anchor = AnchorStyles.Right;
+            headerRepeaterStatus.Margin = new Padding(0);
+            headerRepeaterStatus.Padding = new Padding(6, 2, 6, 2);
+            header.Controls.Add(headerRepeaterStatus, 4, 0);
             return header;
         }
 
@@ -179,16 +261,20 @@ namespace Dnfclf
             strip.Padding = new Padding(12, 0, 12, 0);
             stripAdmin = new ToolStripStatusLabel("管理员模式");
             stripBackend = new ToolStripStatusLabel("DPS：启动中");
+            stripBackend.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             stripRepeater = new ToolStripStatusLabel("连发：关闭");
-            stripData = new ToolStripStatusLabel("数据目录：" + settings.DataDirectory);
-            stripData.Spring = true;
-            stripData.TextAlign = ContentAlignment.MiddleRight;
+            stripRepeater.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             strip.Items.Add(stripAdmin);
             strip.Items.Add(new ToolStripSeparator());
             strip.Items.Add(stripBackend);
             strip.Items.Add(new ToolStripSeparator());
             strip.Items.Add(stripRepeater);
-            strip.Items.Add(stripData);
+            ToolStripStatusLabel stripVersion = new ToolStripStatusLabel("版本 " + AppVersion);
+            stripVersion.Spring = true;
+            stripVersion.TextAlign = ContentAlignment.MiddleRight;
+            stripVersion.ForeColor = Color.Black;
+            stripVersion.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            strip.Items.Add(stripVersion);
             return strip;
         }
 
@@ -219,26 +305,26 @@ namespace Dnfclf
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
             root.ColumnCount = 1;
-            root.RowCount = 3;
+            root.RowCount = 4;
             root.Padding = new Padding(4, 8, 4, 4);
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 132f));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 60f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
             TableLayoutPanel cards = new TableLayoutPanel();
             cards.Dock = DockStyle.Fill;
-            cards.ColumnCount = 5;
+            cards.ColumnCount = 4;
             cards.RowCount = 1;
             cards.Margin = new Padding(0);
-            for (int i = 0; i < 5; i++)
-                cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
+            for (int i = 0; i < 4; i++)
+                cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
             cards.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             cards.Controls.Add(CreateMetricCard("全队实时 DPS", out lblDps, AccentColor), 0, 0);
             cards.Controls.Add(CreateMetricCard("追踪伤害", out lblTracked, Color.FromArgb(239, 143, 61)), 1, 0);
             cards.Controls.Add(CreateMetricCard("全队累计伤害", out lblTotal, Color.FromArgb(120, 93, 224)), 2, 0);
             cards.Controls.Add(CreateMetricCard("有效战斗时间", out lblElapsed, Color.FromArgb(50, 151, 111)), 3, 0);
-            cards.Controls.Add(CreateMetricCard("怪物数量", out lblMonsters, Color.FromArgb(219, 83, 106)), 4, 0);
             root.Controls.Add(cards, 0, 0);
 
             Panel actionBar = new Panel();
@@ -248,7 +334,7 @@ namespace Dnfclf
 
             dpsStatusDot = new Panel();
             dpsStatusDot.Size = new Size(10, 10);
-            dpsStatusDot.Location = new Point(18, 17);
+            dpsStatusDot.Location = new Point(18, 19);
             dpsStatusDot.BackColor = Color.FromArgb(230, 155, 50);
             actionBar.Controls.Add(dpsStatusDot);
 
@@ -262,18 +348,21 @@ namespace Dnfclf
 
             FlowLayoutPanel actions = new FlowLayoutPanel();
             actions.Dock = DockStyle.Right;
-            actions.Width = 410;
+            actions.AutoSize = true;
+            actions.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             actions.FlowDirection = FlowDirection.RightToLeft;
             actions.WrapContents = false;
-            actions.Padding = new Padding(0, 8, 10, 0);
+            actions.Padding = new Padding(0, 7, 10, 7);
             actions.BackColor = Color.White;
 
             btnResetDps = CreateToolButton("重置统计");
             btnResetDps.Click += OnResetDps;
             actions.Controls.Add(btnResetDps);
 
-            btnToggleDps = CreateToolButton("关闭 DPS（F12）");
-            btnToggleDps.Width = 136;
+            btnToggleDps = CreateToolButton("关闭 DPS");
+            btnToggleDps.AutoSize = false;
+            btnToggleDps.Width = 104;
+            btnToggleDps.Height = 32;
             btnToggleDps.Click += OnToggleDpsClick;
             actions.Controls.Add(btnToggleDps);
 
@@ -288,9 +377,55 @@ namespace Dnfclf
             actionBar.Controls.SetChildIndex(actions, 0);
             root.Controls.Add(actionBar, 0, 1);
 
+            root.Controls.Add(
+                CreateHotkeyBar(
+                    "开启/关闭热键（支持组合键）",
+                    out btnDpsHotkey,
+                    FormatDpsHotkey(),
+                    OnDpsHotkeyButtonClick),
+                0, 2);
+
             gridPlayers = CreatePlayersGrid();
-            root.Controls.Add(gridPlayers, 0, 2);
+            root.Controls.Add(gridPlayers, 0, 3);
             return root;
+        }
+
+        private Panel CreateHotkeyBar(
+            string labelText,
+            out Button button,
+            string initialText,
+            EventHandler onClick)
+        {
+            Panel hotkeyBar = new Panel();
+            hotkeyBar.Dock = DockStyle.Fill;
+            hotkeyBar.BackColor = Color.White;
+            hotkeyBar.Margin = new Padding(6, 0, 6, 8);
+            hotkeyBar.Padding = new Padding(20, 0, 18, 0);
+
+            Label lblHotkeyTitle = new Label();
+            lblHotkeyTitle.Text = labelText;
+            lblHotkeyTitle.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+            lblHotkeyTitle.ForeColor = TextColor;
+            lblHotkeyTitle.AutoSize = true;
+            lblHotkeyTitle.Location = new Point(20, 13);
+            hotkeyBar.Controls.Add(lblHotkeyTitle);
+
+            Panel hotkeyRight = new Panel();
+            hotkeyRight.Dock = DockStyle.Right;
+            hotkeyRight.Width = 196;
+            hotkeyRight.Padding = new Padding(0, 7, 0, 7);
+
+            button = new Button();
+            button.Dock = DockStyle.Fill;
+            button.FlatStyle = FlatStyle.Flat;
+            button.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            button.Cursor = Cursors.Hand;
+            button.TabStop = false;
+            button.Click += onClick;
+            ApplyHotkeyButtonIdleStyle(button, initialText);
+            hotkeyRight.Controls.Add(button);
+            hotkeyBar.Controls.Add(hotkeyRight);
+            return hotkeyBar;
         }
 
         private Panel CreateMetricCard(string caption, out Label valueLabel, Color accent)
@@ -320,8 +455,9 @@ namespace Dnfclf
             valueLabel.Font = new Font("Segoe UI", 19f, FontStyle.Bold);
             valueLabel.AutoEllipsis = true;
             valueLabel.AutoSize = false;
-            valueLabel.Location = new Point(14, 46);
-            valueLabel.Size = new Size(172, 55);
+            valueLabel.Location = new Point(16, 46);
+            valueLabel.Size = new Size(Math.Max(100, card.Width - 28), 55);
+            valueLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             valueLabel.TextAlign = ContentAlignment.MiddleLeft;
             card.Controls.Add(valueLabel);
             return card;
@@ -334,18 +470,21 @@ namespace Dnfclf
             grid.Dock = DockStyle.Fill;
             grid.Margin = new Padding(6, 0, 6, 4);
             grid.AutoGenerateColumns = false;
+            grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             grid.Columns.Add(CreateTextColumn("rank", "#", 48, DataGridViewContentAlignment.MiddleCenter));
             DataGridViewTextBoxColumn name = CreateTextColumn(
-                "name", "玩家", 180, DataGridViewContentAlignment.MiddleLeft);
+                "name", "玩家", 180, DataGridViewContentAlignment.MiddleCenter);
             name.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             name.MinimumWidth = 160;
             grid.Columns.Add(name);
-            grid.Columns.Add(CreateTextColumn("damage", "累计伤害", 128, DataGridViewContentAlignment.MiddleRight));
-            grid.Columns.Add(CreateTextColumn("share", "伤害占比", 86, DataGridViewContentAlignment.MiddleRight));
-            grid.Columns.Add(CreateTextColumn("maxHit", "最高单次", 110, DataGridViewContentAlignment.MiddleRight));
-            grid.Columns.Add(CreateTextColumn("combo", "最高连击", 86, DataGridViewContentAlignment.MiddleRight));
-            grid.Columns.Add(CreateTextColumn("kills", "击杀", 68, DataGridViewContentAlignment.MiddleRight));
+            grid.Columns.Add(CreateTextColumn("damage", "累计伤害", 128, DataGridViewContentAlignment.MiddleCenter));
+            grid.Columns.Add(CreateTextColumn("share", "伤害占比", 86, DataGridViewContentAlignment.MiddleCenter));
+            grid.Columns.Add(CreateTextColumn("maxHit", "最高单次", 110, DataGridViewContentAlignment.MiddleCenter));
+            grid.Columns.Add(CreateTextColumn("combo", "最高连击", 86, DataGridViewContentAlignment.MiddleCenter));
+            grid.Columns.Add(CreateTextColumn("kills", "击杀", 68, DataGridViewContentAlignment.MiddleCenter));
             grid.Columns.Add(CreateTextColumn("self", "本机", 58, DataGridViewContentAlignment.MiddleCenter));
+            foreach (DataGridViewColumn col in grid.Columns)
+                col.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
             return grid;
         }
 
@@ -357,38 +496,16 @@ namespace Dnfclf
             root.RowCount = 3;
             root.Padding = new Padding(4, 8, 4, 4);
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 118f));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-            Panel intro = new Panel();
-            intro.Dock = DockStyle.Fill;
-            intro.BackColor = Color.White;
-            intro.Margin = new Padding(6, 0, 6, 8);
-            Label introTitle = new Label();
-            introTitle.Text = "全局物理键连发";
-            introTitle.Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold);
-            introTitle.ForeColor = TextColor;
-            introTitle.AutoSize = true;
-            introTitle.Location = new Point(20, 16);
-            intro.Controls.Add(introTitle);
-            Label introText = new Label();
-            introText.Text = "Raw Input 监听物理键，独立高精度线程定时，通过 Win32 SendInput 以扫描码发往当前前台窗口。\r\n" +
-                             "仅 DNFC 在前台且绑定键按住约 200ms 后连发；点按、聊天或切到浏览器不会触发。F11 可开关连发。";
-            introText.ForeColor = MutedColor;
-            introText.AutoSize = false;
-            introText.Location = new Point(22, 49);
-            introText.Size = new Size(900, 54);
-            introText.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            intro.Controls.Add(introText);
-            root.Controls.Add(intro, 0, 0);
 
             Panel controlBar = new Panel();
             controlBar.Dock = DockStyle.Fill;
             controlBar.BackColor = Color.White;
             controlBar.Margin = new Padding(6, 0, 6, 8);
             chkRepeaterEnabled = new CheckBox();
-            chkRepeaterEnabled.Text = "启用全局连发（F11 开关 · 启动默认开启）";
+            chkRepeaterEnabled.Text = BuildRepeaterToggleText();
             chkRepeaterEnabled.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
             chkRepeaterEnabled.ForeColor = TextColor;
             chkRepeaterEnabled.AutoSize = true;
@@ -403,7 +520,15 @@ namespace Dnfclf
             lblInputSource.Width = 390;
             lblInputSource.Padding = new Padding(0, 0, 18, 0);
             controlBar.Controls.Add(lblInputSource);
-            root.Controls.Add(controlBar, 0, 1);
+            root.Controls.Add(controlBar, 0, 0);
+
+            root.Controls.Add(
+                CreateHotkeyBar(
+                    "开启/关闭热键（支持组合键）",
+                    out btnRepeaterHotkey,
+                    FormatRepeaterHotkey(),
+                    OnRepeaterHotkeyButtonClick),
+                0, 1);
 
             Panel editor = new Panel();
             editor.Dock = DockStyle.Fill;
@@ -445,28 +570,39 @@ namespace Dnfclf
             gridBindings.Dock = DockStyle.Fill;
             gridBindings.MultiSelect = false;
             gridBindings.EditMode = DataGridViewEditMode.EditOnEnter;
-            gridBindings.Columns.Add(CreateTextColumn("key", "物理按键", 160, DataGridViewContentAlignment.MiddleLeft));
+            DataGridViewTextBoxColumn keyColumn = CreateTextColumn(
+                "key", "物理按键", 160, DataGridViewContentAlignment.MiddleCenter);
+            keyColumn.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            gridBindings.Columns.Add(keyColumn);
             DataGridViewTextBoxColumn intervalColumn = CreateTextColumn(
-                "interval", "连发间隔（ms）", 220, DataGridViewContentAlignment.MiddleLeft);
-            intervalColumn.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-            intervalColumn.MinimumWidth = 180;
+                "interval", "连发间隔（ms）", 180, DataGridViewContentAlignment.MiddleCenter);
+            intervalColumn.MinimumWidth = 140;
+            intervalColumn.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
             gridBindings.Columns.Add(intervalColumn);
+            DataGridViewTextBoxColumn jobsColumn = CreateTextColumn(
+                "jobs", "适用职业", 260, DataGridViewContentAlignment.MiddleCenter);
+            jobsColumn.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            jobsColumn.MinimumWidth = 180;
+            jobsColumn.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            gridBindings.Columns.Add(jobsColumn);
             gridBindings.ReadOnly = false;
             gridBindings.Columns[0].ReadOnly = true;
             gridBindings.Columns[1].ReadOnly = false;
+            gridBindings.Columns[2].ReadOnly = true;
             gridBindings.CellEndEdit += OnBindingCellEndEdit;
+            gridBindings.CellClick += OnBindingCellClick;
+            gridBindings.EditingControlShowing += OnBindingEditingControlShowing;
             editor.Controls.Add(gridBindings);
             editor.Controls.SetChildIndex(gridBindings, 0);
 
             Panel tips = new Panel();
             tips.Dock = DockStyle.Bottom;
-            tips.Height = 64;
+            tips.Height = 36;
             tips.Padding = new Padding(0, 10, 0, 0);
             Label tip = new Label();
             tip.Dock = DockStyle.Fill;
             tip.ForeColor = MutedColor;
-            tip.Text = "间隔 ≤ 1 ms：按下与抬起在同一次 SendInput 中提交。\r\n" +
-                       "间隔 > 1 ms：按住时长自动取 min(3 ms, max(1 ms, 间隔 ÷ 2))，相位漂移超过一周期时重新排程。";
+            tip.Text = "连发间隔设置值1-1000ms";
             tips.Controls.Add(tip);
             editor.Controls.Add(tips);
 
@@ -539,7 +675,52 @@ namespace Dnfclf
             overlay.UpdateState(currentState);
             UpdateOverlayVisibility(currentState);
             dpsTimer.Start();
+            jobTimer.Start();
             StartBackendEnsure();
+            PollCurrentJob();
+        }
+
+        private void OnJobTimerTick(object sender, EventArgs e)
+        {
+            PollCurrentJob();
+        }
+
+        private void PollCurrentJob()
+        {
+            if (Interlocked.Exchange(ref jobPolling, 1) != 0)
+                return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CurrentCharacterSnapshot snapshot = null;
+                try
+                {
+                    snapshot = jobReader.ReadCurrent();
+                }
+                catch
+                {
+                    snapshot = new CurrentCharacterSnapshot();
+                }
+                Interlocked.Exchange(ref jobPolling, 0);
+                if (snapshot == null)
+                    snapshot = new CurrentCharacterSnapshot();
+
+                repeater.SetCurrentJob(snapshot.Valid ? snapshot.JobId : -1);
+
+                bool changed = currentCharacter == null ||
+                    currentCharacter.Valid != snapshot.Valid ||
+                    currentCharacter.JobId != snapshot.JobId ||
+                    currentCharacter.GrowType != snapshot.GrowType ||
+                    !string.Equals(currentCharacter.Name, snapshot.Name, StringComparison.Ordinal);
+                if (changed)
+                {
+                    currentCharacter = snapshot;
+                    PostUi(delegate
+                    {
+                        UpdateRepeaterSummary();
+                        ApplyDpsState(currentState);
+                    });
+                }
+            });
         }
 
         private void StartBackendEnsure()
@@ -641,11 +822,12 @@ namespace Dnfclf
                     return;
                 if (currentState != null && currentState.ok)
                     return;
+                dpsStatusDot.Visible = true;
                 dpsStatusDot.BackColor = Color.FromArgb(230, 155, 50);
                 lblDpsStatus.Text = progress;
-                headerStatus.Text = "DPS 正在快速定位";
-                headerStatus.ForeColor = Color.FromArgb(247, 202, 117);
+                ApplyHeaderStatus(headerDpsStatus, "DPS：定位中", Color.FromArgb(247, 202, 117));
                 stripBackend.Text = "DPS：准备类型缓存";
+                stripBackend.ForeColor = Color.FromArgb(180, 110, 16);
                 overlay.UpdateProgress(progress);
             });
         }
@@ -655,12 +837,21 @@ namespace Dnfclf
             if (state == null)
                 state = DpsState.Offline("无 DPS 数据");
             currentState = state;
-            UpdateOverlayPlacement(state);
+            bool showOverlay = IsDpsEnabled() &&
+                settings.Current.OverlayEnabled &&
+                DpsModePolicy.IsDungeonActive(state);
             double teamTotal = CalculateTeamTotal(state);
 
             if (hiddenToTray)
             {
-                overlay.UpdateState(state);
+                if (showOverlay)
+                    UpdateOverlayPlacement(state);
+                string hiddenOverlaySig = BuildOverlaySignature(state);
+                if (hiddenOverlaySig != lastOverlaySignature)
+                {
+                    lastOverlaySignature = hiddenOverlaySig;
+                    overlay.UpdateState(state);
+                }
                 UpdateOverlayVisibility(state);
                 return;
             }
@@ -669,20 +860,20 @@ namespace Dnfclf
             lblTracked.Text = FormatCompact(state.trackedDamage);
             lblTotal.Text = FormatCompact(teamTotal);
             lblElapsed.Text = FormatElapsed(state.elapsedSec);
-            lblMonsters.Text = "已屏蔽";
 
             if (state.status == "disabled")
             {
+                dpsStatusDot.Visible = true;
                 dpsStatusDot.BackColor = Color.FromArgb(106, 120, 140);
                 lblDpsStatus.Text = string.IsNullOrEmpty(state.message)
-                    ? "DPS 已关闭，按 F12 或点击“开启 DPS”重新开启" : state.message;
-                headerStatus.Text = "DPS 已关闭";
-                headerStatus.ForeColor = Color.FromArgb(157, 173, 201);
+                    ? "DPS 已关闭，按 " + FormatDpsHotkey() + " 或点击“开启 DPS”重新开启" : state.message;
+                ApplyHeaderStatus(headerDpsStatus, "DPS：已关闭", Color.FromArgb(157, 173, 201));
                 stripBackend.Text = "DPS：关闭";
-                stripBackend.ForeColor = Color.FromArgb(110, 121, 140);
+                stripBackend.ForeColor = Color.FromArgb(125, 140, 165);
             }
             else if (!state.ok)
             {
+                dpsStatusDot.Visible = true;
                 bool waiting = state.status == "waiting" || state.status == "starting";
                 if (waiting)
                 {
@@ -690,55 +881,78 @@ namespace Dnfclf
                     lblDpsStatus.Text = string.IsNullOrEmpty(state.message)
                         ? "DPS 后端已连接，正在等待游戏数据…" : state.message;
                     bool gameNotRunning = state.status == "waiting";
-                    headerStatus.Text = gameNotRunning
-                        ? "DPS 等待游戏启动" : "DPS 已连接 · 正在定位";
-                    headerStatus.ForeColor = Color.FromArgb(247, 202, 117);
+                    ApplyHeaderStatus(
+                        headerDpsStatus,
+                        gameNotRunning ? "DPS：等待游戏" : "DPS：定位中",
+                        Color.FromArgb(247, 202, 117));
                     stripBackend.Text = gameNotRunning
                         ? "DPS：等待游戏" : "DPS：已连接，正在定位";
+                    stripBackend.ForeColor = Color.FromArgb(180, 110, 16);
                 }
                 else
                 {
                     dpsStatusDot.BackColor = Color.FromArgb(224, 91, 104);
                     lblDpsStatus.Text = string.IsNullOrEmpty(state.message)
                         ? "DPS 后端未就绪" : state.message;
-                    headerStatus.Text = "DPS 后端未就绪";
-                    headerStatus.ForeColor = Color.FromArgb(255, 154, 146);
+                    ApplyHeaderStatus(headerDpsStatus, "DPS：未连接", Color.FromArgb(255, 154, 146));
                     stripBackend.Text = "DPS：未连接";
+                    stripBackend.ForeColor = Color.FromArgb(196, 52, 64);
                 }
             }
             else if (!DpsModePolicy.IsDungeonActive(state))
             {
-                dpsStatusDot.BackColor = Color.FromArgb(106, 120, 140);
-                lblDpsStatus.Text = "城镇中 · DPS 已自动关闭，进入副本后自动开启";
-                headerStatus.Text = "DPS 已自动关闭 · 城镇待机";
-                headerStatus.ForeColor = Color.FromArgb(157, 173, 201);
-                stripBackend.Text = "DPS：城镇待机";
-                stripBackend.ForeColor = Color.FromArgb(110, 121, 140);
+                bool inCharacterSelect = currentCharacter == null || !currentCharacter.Valid;
+                if (inCharacterSelect)
+                {
+                    dpsStatusDot.Visible = true;
+                    dpsStatusDot.BackColor = Color.FromArgb(230, 155, 50);
+                    lblDpsStatus.Text = "等待选择角色";
+                    ApplyHeaderStatus(headerDpsStatus, "DPS：等待选择角色", Color.FromArgb(247, 202, 117));
+                    stripBackend.Text = "DPS：等待选择角色";
+                    stripBackend.ForeColor = Color.FromArgb(180, 110, 16);
+                }
+                else
+                {
+                    dpsStatusDot.Visible = true;
+                    dpsStatusDot.BackColor = Color.FromArgb(106, 120, 140);
+                    lblDpsStatus.Text = "城镇中 · DPS 已自动关闭，进入副本后自动开启";
+                    ApplyHeaderStatus(headerDpsStatus, "DPS：城镇待机", Color.FromArgb(157, 173, 201));
+                    stripBackend.Text = "DPS：城镇待机";
+                    stripBackend.ForeColor = Color.FromArgb(125, 140, 165);
+                }
             }
             else
             {
+                dpsStatusDot.Visible = true;
                 string timer = TimerStateLabel(state);
                 if (state.totalDamage > 0)
                 {
                     dpsStatusDot.BackColor = Color.FromArgb(35, 184, 117);
                     lblDpsStatus.Text = "实时读取中 · " + timer +
                         (state.processId > 0 ? " · DNFC PID " + state.processId : string.Empty);
-                    headerStatus.Text = "DPS 实时连接 · " + timer;
-                    headerStatus.ForeColor = Color.FromArgb(112, 225, 212);
+                    ApplyHeaderStatus(headerDpsStatus, "DPS：运行中", Color.FromArgb(74, 222, 128));
                 }
                 else
                 {
                     dpsStatusDot.BackColor = Color.FromArgb(48, 157, 205);
                     lblDpsStatus.Text = "已进入副本 · " + timer;
-                    headerStatus.Text = "DPS 已自动开启";
-                    headerStatus.ForeColor = Color.FromArgb(155, 204, 242);
+                    ApplyHeaderStatus(headerDpsStatus, "DPS：运行中", Color.FromArgb(74, 222, 128));
                 }
                 stripBackend.Text = state.processId > 0
                     ? "DPS：已连接（PID " + state.processId + "）" : "DPS：已连接";
+                stripBackend.ForeColor = Color.FromArgb(21, 140, 92);
             }
 
+            if (showOverlay)
+                UpdateOverlayPlacement(state);
+
             UpdatePlayerRows(state, teamTotal);
-            overlay.UpdateState(state);
+            string overlaySig = BuildOverlaySignature(state);
+            if (overlaySig != lastOverlaySignature)
+            {
+                lastOverlaySignature = overlaySig;
+                overlay.UpdateState(state);
+            }
             UpdateOverlayVisibility(state);
             UpdateDpsControls();
             UpdateRepeaterSummary();
@@ -794,6 +1008,11 @@ namespace Dnfclf
                 return a.index.CompareTo(b.index);
             });
 
+            string signature = BuildPlayerTableSignature(players, teamTotal);
+            if (signature == lastPlayerTableSignature)
+                return;
+            lastPlayerTableSignature = signature;
+
             gridPlayers.SuspendLayout();
             gridPlayers.Rows.Clear();
             for (int i = 0; i < players.Count; i++)
@@ -817,6 +1036,55 @@ namespace Dnfclf
             }
             gridPlayers.ClearSelection();
             gridPlayers.ResumeLayout();
+        }
+
+        private static string BuildPlayerTableSignature(List<DpsPlayer> players, double teamTotal)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(128);
+            sb.Append(Math.Round(teamTotal));
+            sb.Append('|');
+            sb.Append(players.Count);
+            for (int i = 0; i < players.Count; i++)
+            {
+                DpsPlayer p = players[i];
+                sb.Append(';');
+                sb.Append(p.index);
+                sb.Append(':');
+                sb.Append(p.name ?? string.Empty);
+                sb.Append(':');
+                sb.Append(Math.Round(p.totalDamage));
+                sb.Append(':');
+                sb.Append(Math.Round(Math.Max(p.maxDamage, p.highestDamage)));
+                sb.Append(':');
+                sb.Append(Math.Round(p.maxCombo));
+                sb.Append(':');
+                sb.Append(Math.Round(p.monsterKillCount));
+                sb.Append(':');
+                sb.Append(p.isSelf ? '1' : '0');
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildOverlaySignature(DpsState state)
+        {
+            if (state == null || state.players == null || state.players.Count == 0)
+                return state == null ? "null" : (state.status + "|0");
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(96);
+            sb.Append(state.status);
+            sb.Append('|');
+            sb.Append(state.players.Count);
+            for (int i = 0; i < state.players.Count; i++)
+            {
+                DpsPlayer p = state.players[i];
+                if (p == null) continue;
+                sb.Append(';');
+                sb.Append(p.index);
+                sb.Append(':');
+                sb.Append(p.name ?? string.Empty);
+                sb.Append(':');
+                sb.Append(Math.Round(p.totalDamage));
+            }
+            return sb.ToString();
         }
 
         private static double CalculateTeamTotal(DpsState state)
@@ -855,28 +1123,282 @@ namespace Dnfclf
             SetDpsEnabled(!IsDpsEnabled());
         }
 
+        private static int ReadCurrentModifierFlags()
+        {
+            int mods = 0;
+            if ((GetAsyncKeyState(0x11) & 0x8000) != 0)
+                mods |= AppSettings.HotkeyModCtrl;
+            if ((GetAsyncKeyState(0x12) & 0x8000) != 0)
+                mods |= AppSettings.HotkeyModAlt;
+            if ((GetAsyncKeyState(0x10) & 0x8000) != 0)
+                mods |= AppSettings.HotkeyModShift;
+            return mods;
+        }
+
+        private string FormatDpsHotkey()
+        {
+            return AppSettings.FormatHotkey(dpsHotkeyModifiers, dpsHotkey.Code);
+        }
+
+        private string FormatRepeaterHotkey()
+        {
+            return AppSettings.FormatHotkey(repeaterHotkeyModifiers, repeaterHotkey.Code);
+        }
+
+        private string BuildRepeaterToggleText()
+        {
+            return "启用全局连发（" + FormatRepeaterHotkey() + " 开关 · 启动默认开启）";
+        }
+
+        private static void ApplyHotkeyButtonIdleStyle(Button button, string text)
+        {
+            if (button == null)
+                return;
+            button.Text = text;
+            button.BackColor = Color.FromArgb(245, 248, 252);
+            button.ForeColor = TextColor;
+            button.FlatAppearance.BorderColor = Color.FromArgb(192, 202, 218);
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(232, 242, 248);
+        }
+
+        private static void ApplyHotkeyButtonCapturingStyle(Button button, string text)
+        {
+            if (button == null)
+                return;
+            button.Text = text;
+            button.BackColor = Color.FromArgb(231, 246, 249);
+            button.ForeColor = AccentColor;
+            button.FlatAppearance.BorderColor = AccentColor;
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(231, 246, 249);
+        }
+
+        private static void ApplyHotkeyButtonErrorStyle(Button button, string text)
+        {
+            if (button == null)
+                return;
+            button.Text = text;
+            button.BackColor = Color.FromArgb(220, 53, 69);
+            button.ForeColor = Color.White;
+            button.FlatAppearance.BorderColor = Color.FromArgb(176, 42, 55);
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 53, 69);
+        }
+
+        private void ShowHotkeyRejected(Button button, string message)
+        {
+            hotkeyCaptureTimer.Stop();
+            capturingHotkeyTarget = HotkeyCaptureTarget.None;
+            ApplyHotkeyButtonIdleStyle(btnRepeaterHotkey, FormatRepeaterHotkey());
+            ApplyHotkeyButtonIdleStyle(btnDpsHotkey, FormatDpsHotkey());
+            ApplyHotkeyButtonErrorStyle(button, message);
+            hotkeyFeedbackTimer.Stop();
+            hotkeyFeedbackTimer.Start();
+        }
+
+        private void OnHotkeyCaptureTimerTick(object sender, EventArgs e)
+        {
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.None)
+            {
+                hotkeyCaptureTimer.Stop();
+                return;
+            }
+            hotkeyCaptureSecondsLeft--;
+            if (hotkeyCaptureSecondsLeft <= 0)
+            {
+                CancelHotkeyCapture();
+                return;
+            }
+            Button activeBtn = ActiveHotkeyCaptureButton();
+            if (activeBtn != null)
+            {
+                string prefix = string.IsNullOrEmpty(hotkeyPendingText)
+                    ? "请按快捷键" : hotkeyPendingText;
+                activeBtn.Text = prefix + "（" + hotkeyCaptureSecondsLeft + "s）";
+            }
+        }
+
+        private void OnHotkeyFeedbackTimerTick(object sender, EventArgs e)
+        {
+            hotkeyFeedbackTimer.Stop();
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.None)
+            {
+                ApplyHotkeyButtonIdleStyle(btnRepeaterHotkey, FormatRepeaterHotkey());
+                ApplyHotkeyButtonIdleStyle(btnDpsHotkey, FormatDpsHotkey());
+            }
+        }
+
+        private Button ActiveHotkeyCaptureButton()
+        {
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.Repeater)
+                return btnRepeaterHotkey;
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.Dps)
+                return btnDpsHotkey;
+            return null;
+        }
+
+        private void OnRepeaterHotkeyButtonClick(object sender, EventArgs e)
+        {
+            ToggleHotkeyCapture(HotkeyCaptureTarget.Repeater);
+        }
+
+        private void OnDpsHotkeyButtonClick(object sender, EventArgs e)
+        {
+            ToggleHotkeyCapture(HotkeyCaptureTarget.Dps);
+        }
+
+        private void ToggleHotkeyCapture(HotkeyCaptureTarget target)
+        {
+            hotkeyFeedbackTimer.Stop();
+            if (capturingHotkeyTarget == target)
+            {
+                CancelHotkeyCapture();
+                return;
+            }
+            CancelHotkeyCapture();
+            capturingHotkeyTarget = target;
+            hotkeyCaptureSecondsLeft = 5;
+            hotkeyPendingText = string.Empty;
+            ApplyHotkeyButtonCapturingStyle(ActiveHotkeyCaptureButton(), "请按快捷键（5s）");
+            hotkeyCaptureTimer.Stop();
+            hotkeyCaptureTimer.Start();
+        }
+
+        private void CancelHotkeyCapture()
+        {
+            hotkeyCaptureTimer.Stop();
+            hotkeyPendingText = string.Empty;
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.None)
+                return;
+            capturingHotkeyTarget = HotkeyCaptureTarget.None;
+            ApplyHotkeyButtonIdleStyle(btnRepeaterHotkey, FormatRepeaterHotkey());
+            ApplyHotkeyButtonIdleStyle(btnDpsHotkey, FormatDpsHotkey());
+        }
+
+        private bool HandleRepeaterHotkeyCaptureKey(int vk)
+        {
+            HotkeyCaptureTarget target = capturingHotkeyTarget;
+            if (target == HotkeyCaptureTarget.None)
+                return false;
+            if (vk == (int)Keys.Escape)
+            {
+                CancelHotkeyCapture();
+                return true;
+            }
+            Button activeBtn = ActiveHotkeyCaptureButton();
+            // 单独按下修饰键时，重置 5 秒超时并实时显示当前组合。
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12 ||
+                vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 ||
+                vk == 0xA4 || vk == 0xA5)
+            {
+                int pendingMods = ReadCurrentModifierFlags();
+                List<string> parts = new List<string>(4);
+                if ((pendingMods & AppSettings.HotkeyModCtrl) != 0) parts.Add("CTRL");
+                if ((pendingMods & AppSettings.HotkeyModAlt) != 0) parts.Add("ALT");
+                if ((pendingMods & AppSettings.HotkeyModShift) != 0) parts.Add("SHIFT");
+                hotkeyCaptureSecondsLeft = 5;
+                hotkeyPendingText = parts.Count > 0 ? string.Join("+", parts) + "+…" : string.Empty;
+                if (activeBtn != null)
+                {
+                    string prefix = string.IsNullOrEmpty(hotkeyPendingText)
+                        ? "请按快捷键" : hotkeyPendingText;
+                    activeBtn.Text = prefix + "（5s）";
+                }
+                hotkeyCaptureTimer.Stop();
+                hotkeyCaptureTimer.Start();
+                return true;
+            }
+
+            KeySpec spec = KeyCatalog.FromWinFormsKey((Keys)vk);
+            if (spec == null)
+            {
+                ShowHotkeyRejected(activeBtn, "不可绑定该按键");
+                return true;
+            }
+            int mods = ReadCurrentModifierFlags();
+
+            if (target == HotkeyCaptureTarget.Repeater)
+            {
+                if (mods == dpsHotkeyModifiers &&
+                    string.Equals(spec.Code, dpsHotkey.Code, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowHotkeyRejected(activeBtn, "按键冲突");
+                    SetStatus(AppSettings.FormatHotkey(mods, spec.Code) + " 已用于开关 DPS，请换一个热键");
+                    return true;
+                }
+                hotkeyCaptureTimer.Stop();
+                capturingHotkeyTarget = HotkeyCaptureTarget.None;
+                repeaterHotkey = spec;
+                repeaterHotkeyModifiers = mods;
+                repeaterHotkeySnapshot = new HotkeyBinding(spec, mods);
+                settings.Current.RepeaterHotkeyKeyCode = spec.Code;
+                settings.Current.RepeaterHotkeyModifiers = mods;
+            }
+            else
+            {
+                if (mods == repeaterHotkeyModifiers &&
+                    string.Equals(spec.Code, repeaterHotkey.Code, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowHotkeyRejected(activeBtn, "按键冲突");
+                    SetStatus(AppSettings.FormatHotkey(mods, spec.Code) + " 已用于开关连发，请换一个热键");
+                    return true;
+                }
+                hotkeyCaptureTimer.Stop();
+                capturingHotkeyTarget = HotkeyCaptureTarget.None;
+                dpsHotkey = spec;
+                dpsHotkeyModifiers = mods;
+                dpsHotkeySnapshot = new HotkeyBinding(spec, mods);
+                settings.Current.DpsHotkeyKeyCode = spec.Code;
+                settings.Current.DpsHotkeyModifiers = mods;
+            }
+
+            settings.NormalizeCurrent();
+            try
+            {
+                settings.Save();
+            }
+            catch (Exception ex)
+            {
+                SetStatus("保存热键失败：" + ex.Message);
+            }
+            ApplyHotkeyButtonIdleStyle(btnRepeaterHotkey, FormatRepeaterHotkey());
+            ApplyHotkeyButtonIdleStyle(btnDpsHotkey, FormatDpsHotkey());
+            chkRepeaterEnabled.Text = BuildRepeaterToggleText();
+            repeater.UpdateBindings(settings.Current.Bindings);
+            LoadBindingGrid();
+            UpdateDpsControls();
+            UpdateRepeaterSummary();
+            return true;
+        }
+
         private void OnGlobalPhysicalKey(int vk, int scan, bool extended, bool down)
         {
-            if (repeaterHotkey != null &&
-                repeaterHotkey.MatchesPhysical(vk, scan, extended))
+            if (capturingHotkeyTarget != HotkeyCaptureTarget.None)
+                return;
+            HotkeyBinding rep = repeaterHotkeySnapshot;
+            if (rep != null && rep.Key != null &&
+                rep.Key.MatchesPhysical(vk, scan, extended))
             {
                 if (!down)
                 {
                     Interlocked.Exchange(ref repeaterHotkeyDown, 0);
                     return;
                 }
+                if (ReadCurrentModifierFlags() != rep.Modifiers)
+                    return;
                 if (Interlocked.Exchange(ref repeaterHotkeyDown, 1) == 0)
                     PostUi(ToggleRepeaterFromHotkey);
                 return;
             }
-            if (dpsHotkey == null ||
-                !dpsHotkey.MatchesPhysical(vk, scan, extended))
+            HotkeyBinding dps = dpsHotkeySnapshot;
+            if (dps == null || dps.Key == null ||
+                !dps.Key.MatchesPhysical(vk, scan, extended))
                 return;
             if (!down)
             {
                 Interlocked.Exchange(ref dpsHotkeyDown, 0);
                 return;
             }
+            if (ReadCurrentModifierFlags() != dps.Modifiers)
+                return;
             if (Interlocked.Exchange(ref dpsHotkeyDown, 1) != 0)
                 return;
             PostUi(ToggleDps);
@@ -921,7 +1443,7 @@ namespace Dnfclf
                     if (!IsDpsEnabled())
                     {
                         ApplyDpsState(DpsState.Disabled(stopped
-                            ? "DPS 已关闭，按 F12 或点击“开启 DPS”重新开启"
+                            ? "DPS 已关闭，按 " + FormatDpsHotkey() + " 或点击“开启 DPS”重新开启"
                             : "DPS 已关闭，但采集后端未能完全停止：" + error));
                     }
                 });
@@ -935,9 +1457,7 @@ namespace Dnfclf
             bool enabled = IsDpsEnabled();
             bool transitioning = Interlocked.CompareExchange(
                 ref dpsTransitioning, 0, 0) != 0;
-            btnToggleDps.Text = enabled
-                ? "关闭 DPS（" + dpsHotkey.Label + "）"
-                : "开启 DPS（" + dpsHotkey.Label + "）";
+            btnToggleDps.Text = enabled ? "关闭 DPS" : "开启 DPS";
             btnToggleDps.Enabled = !transitioning;
             btnToggleDps.BackColor = enabled
                 ? Color.FromArgb(255, 241, 238) : Color.FromArgb(231, 247, 239);
@@ -1008,7 +1528,10 @@ namespace Dnfclf
             {
                 BindingConfig binding = settings.Current.Bindings[i];
                 KeySpec spec = KeyCatalog.GetOrDefault(binding.KeyCode);
-                gridBindings.Rows.Add(spec.Label, binding.IntervalMs.ToString(CultureInfo.InvariantCulture));
+                gridBindings.Rows.Add(
+                    spec.Label,
+                    binding.IntervalMs.ToString(CultureInfo.InvariantCulture),
+                    FormatJobsCellText(binding.Jobs));
             }
             gridBindings.ClearSelection();
             loadingUi = false;
@@ -1040,30 +1563,37 @@ namespace Dnfclf
                 if (capture.ShowDialog(this) != DialogResult.OK || capture.SelectedKey == null)
                     return;
                 KeySpec selected = capture.SelectedKey;
-                if (string.Equals(selected.Code, dpsHotkey.Code,
-                    StringComparison.OrdinalIgnoreCase))
+                if (dpsHotkeyModifiers == 0 &&
+                    string.Equals(selected.Code, dpsHotkey.Code,
+                        StringComparison.OrdinalIgnoreCase))
                 {
                     SetStatus(selected.Label + " 已用于关闭 DPS，不能再绑定连发");
                     return;
                 }
-                if (string.Equals(selected.Code, repeaterHotkey.Code,
-                    StringComparison.OrdinalIgnoreCase))
+                if (repeaterHotkeyModifiers == 0 &&
+                    string.Equals(selected.Code, repeaterHotkey.Code,
+                        StringComparison.OrdinalIgnoreCase))
                 {
                     SetStatus(selected.Label + " 已用于开关连发，不能再绑定为连发键位");
                     return;
                 }
-                for (int i = 0; i < settings.Current.Bindings.Count; i++)
-                {
-                    if (string.Equals(settings.Current.Bindings[i].KeyCode, selected.Code,
-                        StringComparison.OrdinalIgnoreCase))
-                    {
-                        SetStatus("按键 " + selected.Label + " 已经绑定");
-                        return;
-                    }
-                }
                 BindingConfig binding = new BindingConfig();
                 binding.KeyCode = selected.Code;
                 binding.IntervalMs = AppSettings.DefaultIntervalMs;
+                binding.Jobs = new List<int>();
+                // 允许同一物理键在不同职业下分别生效；仅当与“全部”重复时提醒。
+                for (int i = 0; i < settings.Current.Bindings.Count; i++)
+                {
+                    BindingConfig existing = settings.Current.Bindings[i];
+                    List<int> existingJobs = JobCatalog.NormalizeJobs(existing.Jobs);
+                    if (string.Equals(existing.KeyCode, selected.Code,
+                        StringComparison.OrdinalIgnoreCase) &&
+                        existingJobs.Count == 0)
+                    {
+                        SetStatus("按键 " + selected.Label + " 已存在“全部”职业配置，请先为其指定职业后再添加");
+                        return;
+                    }
+                }
                 settings.Current.Bindings.Add(binding);
                 LoadBindingGrid();
                 SaveAndApplyBindings();
@@ -1096,23 +1626,323 @@ namespace Dnfclf
             SaveAndApplyBindings();
         }
 
+        private void OnBindingEditingControlShowing(
+            object sender, DataGridViewEditingControlShowingEventArgs e)
+        {
+            TextBox textBox = e.Control as TextBox;
+            if (textBox != null)
+                textBox.TextAlign = HorizontalAlignment.Center;
+        }
+
         private void OnBindingCellEndEdit(object sender, DataGridViewCellEventArgs e)
         {
             if (loadingUi || e.RowIndex < 0 || e.ColumnIndex != 1 ||
                 e.RowIndex >= settings.Current.Bindings.Count)
                 return;
-            object raw = gridBindings.Rows[e.RowIndex].Cells[1].Value;
+            ApplyBindingInterval(e.RowIndex, gridBindings.Rows[e.RowIndex].Cells[1].Value);
+        }
+
+        private void ApplyBindingInterval(int rowIndex, object raw)
+        {
+            if (loadingUi || rowIndex < 0 || rowIndex >= settings.Current.Bindings.Count)
+                return;
             int value;
             if (!int.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture),
                 NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
-                value = settings.Current.Bindings[e.RowIndex].IntervalMs;
+                value = settings.Current.Bindings[rowIndex].IntervalMs;
             value = AppSettings.ClampInterval(value);
-            gridBindings.Rows[e.RowIndex].Cells[1].Value =
+            gridBindings.Rows[rowIndex].Cells[1].Value =
                 value.ToString(CultureInfo.InvariantCulture);
-            if (settings.Current.Bindings[e.RowIndex].IntervalMs == value)
+            if (settings.Current.Bindings[rowIndex].IntervalMs == value)
                 return;
-            settings.Current.Bindings[e.RowIndex].IntervalMs = value;
+            settings.Current.Bindings[rowIndex].IntervalMs = value;
             SaveAndApplyBindings();
+        }
+
+        private static string FormatJobsCellText(IList<int> jobs)
+        {
+            return JobCatalog.FormatSelection(jobs) + "  ▾";
+        }
+
+        private void OnBindingCellClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (loadingUi || e.RowIndex < 0 || e.ColumnIndex != 2 ||
+                e.RowIndex >= settings.Current.Bindings.Count)
+                return;
+            ShowJobSelectorDropDown(e.RowIndex);
+        }
+
+        private void ShowJobSelectorDropDown(int rowIndex)
+        {
+            if (rowIndex < 0 || rowIndex >= settings.Current.Bindings.Count)
+                return;
+
+            BindingConfig binding = settings.Current.Bindings[rowIndex];
+            List<int> normalized = JobCatalog.NormalizeJobs(binding.Jobs);
+            bool allSelected = normalized.Count == 0;
+            HashSet<int> selectedIds = new HashSet<int>(normalized);
+
+            Panel panel = new Panel();
+            panel.BackColor = Color.White;
+            panel.BorderStyle = BorderStyle.FixedSingle;
+            panel.Padding = new Padding(14, 10, 14, 10);
+            panel.Size = new Size(372, 86);
+
+            TableLayoutPanel grid = new TableLayoutPanel();
+            grid.Dock = DockStyle.Fill;
+            grid.ColumnCount = 4;
+            grid.RowCount = 2;
+            for (int c = 0; c < 4; c++)
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            for (int r = 0; r < 2; r++)
+                grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            panel.Controls.Add(grid);
+
+            bool updating = true;
+            bool dirty = false;
+            CheckBox chkAll = new CheckBox();
+            chkAll.Text = "全部";
+            chkAll.Font = dropdownBoldFont;
+            chkAll.ForeColor = TextColor;
+            chkAll.AutoSize = true;
+            chkAll.Anchor = AnchorStyles.Left;
+            chkAll.Checked = allSelected;
+            grid.Controls.Add(chkAll, 0, 0);
+
+            List<CheckBox> jobChecks = new List<CheckBox>(JobCatalog.All.Count);
+            Action syncFromChecks = delegate
+            {
+                if (updating)
+                    return;
+                List<int> chosen = new List<int>();
+                for (int i = 0; i < jobChecks.Count; i++)
+                {
+                    if (jobChecks[i].Checked)
+                        chosen.Add((int)jobChecks[i].Tag);
+                }
+                List<int> clean = JobCatalog.NormalizeJobs(chosen);
+                binding.Jobs = clean;
+                if (rowIndex < gridBindings.Rows.Count)
+                    gridBindings.Rows[rowIndex].Cells[2].Value = FormatJobsCellText(clean);
+                updating = true;
+                chkAll.Checked = (clean.Count == 0 && chosen.Count > 0);
+                updating = false;
+                dirty = true;
+            };
+
+            chkAll.CheckedChanged += delegate
+            {
+                if (updating)
+                    return;
+                updating = true;
+                bool check = chkAll.Checked;
+                for (int i = 0; i < jobChecks.Count; i++)
+                    jobChecks[i].Checked = check;
+                updating = false;
+                if (check)
+                {
+                    binding.Jobs = new List<int>();
+                    if (rowIndex < gridBindings.Rows.Count)
+                        gridBindings.Rows[rowIndex].Cells[2].Value = FormatJobsCellText(binding.Jobs);
+                    dirty = true;
+                }
+            };
+
+            for (int i = 0; i < JobCatalog.All.Count; i++)
+            {
+                JobSpec spec = JobCatalog.All[i];
+                CheckBox chk = new CheckBox();
+                chk.Text = spec.Name;
+                chk.Tag = spec.Id;
+                chk.Font = dropdownNormalFont;
+                chk.ForeColor = TextColor;
+                chk.AutoSize = true;
+                chk.Anchor = AnchorStyles.Left;
+                chk.Checked = allSelected || selectedIds.Contains(spec.Id);
+                chk.CheckedChanged += delegate { syncFromChecks(); };
+                jobChecks.Add(chk);
+                int slot = i + 1;
+                grid.Controls.Add(chk, slot % 4, slot / 4);
+            }
+            updating = false;
+
+            ToolStripDropDown dropDown = new ToolStripDropDown();
+            dropDown.AutoClose = true;
+            dropDown.Padding = Padding.Empty;
+            dropDown.Margin = Padding.Empty;
+            dropDown.DropShadowEnabled = true;
+            ToolStripControlHost host = new ToolStripControlHost(panel);
+            host.Padding = Padding.Empty;
+            host.Margin = Padding.Empty;
+            host.AutoSize = false;
+            host.Size = panel.Size;
+            dropDown.Items.Add(host);
+            dropDown.Closed += delegate
+            {
+                if (binding.Jobs != null && binding.Jobs.Count == 0 && !chkAll.Checked)
+                {
+                    // 如果用户把“全部”取消后一个都没选，回退为“全部”避免死绑定。
+                    binding.Jobs = new List<int>();
+                    if (rowIndex < gridBindings.Rows.Count)
+                        gridBindings.Rows[rowIndex].Cells[2].Value = FormatJobsCellText(binding.Jobs);
+                    dirty = true;
+                }
+                if (dirty)
+                    SaveAndApplyBindings();
+                PostUi(delegate
+                {
+                    if (!dropDown.IsDisposed)
+                        dropDown.Dispose();
+                });
+            };
+
+            Rectangle cellRect = gridBindings.GetCellDisplayRectangle(2, rowIndex, true);
+            Point screenPoint = gridBindings.PointToScreen(new Point(cellRect.Left, cellRect.Bottom + 2));
+            Screen screen = Screen.FromControl(this);
+            if (screen != null && screenPoint.X + panel.Width > screen.WorkingArea.Right)
+                screenPoint.X = Math.Max(screen.WorkingArea.Left, screen.WorkingArea.Right - panel.Width);
+            if (screen != null && screenPoint.Y + panel.Height > screen.WorkingArea.Bottom)
+                screenPoint.Y = Math.Max(screen.WorkingArea.Top,
+                    gridBindings.PointToScreen(new Point(cellRect.Left, cellRect.Top)).Y - panel.Height - 2);
+            dropDown.Show(screenPoint);
+        }
+
+        private bool HandleBindingEditEnter()
+        {
+            if (gridBindings == null || gridBindings.IsDisposed ||
+                !gridBindings.IsCurrentCellInEditMode)
+                return false;
+            CommitBindingEdit(true);
+            return true;
+        }
+
+        private bool HandleBindingEditOutsideClick(IntPtr targetHandle, IntPtr lParam)
+        {
+            if (gridBindings == null || gridBindings.IsDisposed ||
+                !gridBindings.IsCurrentCellInEditMode)
+                return false;
+            int clickX = (short)(lParam.ToInt64() & 0xFFFF);
+            int clickY = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            Control editingControl = gridBindings.EditingControl;
+            Control target = Control.FromHandle(targetHandle);
+            if (editingControl != null &&
+                (targetHandle == editingControl.Handle ||
+                 (target != null && editingControl.Contains(target))))
+            {
+                int textWidth = TextRenderer.MeasureText(
+                    editingControl.Text ?? string.Empty,
+                    editingControl.Font).Width;
+                int activeWidth = Math.Max(70, textWidth + 32);
+                int center = editingControl.ClientSize.Width / 2;
+                int left = center - activeWidth / 2;
+                int right = center + activeWidth / 2;
+                if (clickX >= left && clickX <= right)
+                    return false;
+                CommitBindingEdit(true);
+                return true;
+            }
+            if (target != null && target != this && !Contains(target))
+                return false;
+            if (target == btnRemoveBinding)
+            {
+                CommitBindingEdit(false);
+                return false;
+            }
+            if (target == gridBindings)
+            {
+                DataGridView.HitTestInfo hit = gridBindings.HitTest(clickX, clickY);
+                if (hit.Type == DataGridViewHitTestType.Cell)
+                {
+                    CommitBindingEdit(false);
+                    return false;
+                }
+                CommitBindingEdit(true);
+                return true;
+            }
+            CommitBindingEdit(true);
+            return false;
+        }
+
+        private void CommitBindingEdit(bool clearSelection)
+        {
+            if (committingBindingEdit || gridBindings == null || gridBindings.IsDisposed ||
+                !gridBindings.IsCurrentCellInEditMode)
+                return;
+            committingBindingEdit = true;
+            try
+            {
+                int rowIndex = gridBindings.CurrentCell != null
+                    ? gridBindings.CurrentCell.RowIndex : -1;
+                int columnIndex = gridBindings.CurrentCell != null
+                    ? gridBindings.CurrentCell.ColumnIndex : -1;
+                Control editingControl = gridBindings.EditingControl;
+                string rawText = editingControl != null
+                    ? editingControl.Text
+                    : (gridBindings.CurrentCell != null
+                        ? Convert.ToString(gridBindings.CurrentCell.Value, CultureInfo.InvariantCulture)
+                        : string.Empty);
+                gridBindings.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                gridBindings.EndEdit();
+                if (columnIndex == 1 && rowIndex >= 0 &&
+                    rowIndex < settings.Current.Bindings.Count)
+                    ApplyBindingInterval(rowIndex, rawText);
+                if (clearSelection)
+                {
+                    gridBindings.ClearSelection();
+                    gridBindings.CurrentCell = null;
+                }
+            }
+            finally
+            {
+                committingBindingEdit = false;
+            }
+        }
+
+        private bool HandleHotkeyCaptureOutsideClick(IntPtr targetHandle)
+        {
+            if (capturingHotkeyTarget == HotkeyCaptureTarget.None)
+                return false;
+            Button activeBtn = ActiveHotkeyCaptureButton();
+            Control target = Control.FromHandle(targetHandle);
+            if (activeBtn != null &&
+                (targetHandle == activeBtn.Handle || target == activeBtn))
+                return false;
+            CancelHotkeyCapture();
+            return false;
+        }
+
+        private sealed class BindingEditMessageFilter : IMessageFilter
+        {
+            private const int WM_KEYDOWN = 0x0100;
+            private const int WM_SYSKEYDOWN = 0x0104;
+            private const int WM_LBUTTONDOWN = 0x0201;
+            private const int WM_NCLBUTTONDOWN = 0x00A1;
+            private const int VK_RETURN = 0x0D;
+            private readonly MainForm owner;
+
+            public BindingEditMessageFilter(MainForm owner)
+            {
+                this.owner = owner;
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg == WM_KEYDOWN || m.Msg == WM_SYSKEYDOWN)
+                {
+                    int vk = m.WParam.ToInt32();
+                    if (owner.HandleRepeaterHotkeyCaptureKey(vk))
+                        return true;
+                    if (m.Msg == WM_KEYDOWN && vk == VK_RETURN)
+                        return owner.HandleBindingEditEnter();
+                    return false;
+                }
+                if (m.Msg == WM_LBUTTONDOWN || m.Msg == WM_NCLBUTTONDOWN)
+                {
+                    owner.HandleHotkeyCaptureOutsideClick(m.HWnd);
+                    return owner.HandleBindingEditOutsideClick(m.HWnd, m.LParam);
+                }
+                return false;
+            }
         }
 
         private void UpdateBindingButtons()
@@ -1185,28 +2015,58 @@ namespace Dnfclf
             RepeaterStatus status = repeater.GetStatus();
             if (status.InputReady)
             {
-                lblInputSource.Text = "输入监听：" + status.InputSource + " · 已就绪";
+                lblInputSource.Text = "输入监听：已就绪";
                 lblInputSource.ForeColor = Color.FromArgb(38, 137, 104);
             }
             else
             {
-                lblInputSource.Text = "输入监听：" + status.InputSource;
+                lblInputSource.Text = "输入监听：未就绪";
                 lblInputSource.ForeColor = Color.FromArgb(201, 82, 88);
             }
             if (!string.IsNullOrEmpty(status.LastError))
                 lblRepeaterState.Text = status.LastError;
             else
+            {
+                string roleText = (currentCharacter != null && currentCharacter.Valid)
+                    ? ("当前角色：" + currentCharacter.Name + "（" + JobCatalog.GetName(currentCharacter.JobId) + "）")
+                    : "当前角色：未识别";
                 lblRepeaterState.Text = status.Enabled
-                    ? "连发运行中 · 监听 " + status.BindingCount + " 个键位 · 已注入 " +
-                      status.PulseCount.ToString("N0") + " 次"
-                    : "按 " + repeaterHotkey.Label + " 开关连发 · 键位与间隔（1–1000 ms）";
+                    ? roleText + " · 连发运行中 · 生效 " + status.ActiveBindingCount + "/" + status.BindingCount +
+                      " 个键位"
+                    : roleText + " · 按 " + FormatRepeaterHotkey() + " 开关连发 · 键位与间隔（1–1000 ms）";
+            }
+            if (!status.InputReady)
+            {
+                ApplyHeaderStatus(headerRepeaterStatus, "连发：未就绪", Color.FromArgb(255, 154, 146));
+            }
+            else if (status.Enabled)
+            {
+                ApplyHeaderStatus(headerRepeaterStatus, "连发：运行中", Color.FromArgb(74, 222, 128));
+            }
+            else
+            {
+                ApplyHeaderStatus(headerRepeaterStatus, "连发：已关闭", Color.FromArgb(157, 173, 201));
+            }
             stripRepeater.Text = status.Enabled
-                ? "连发：开启 · " + status.InputSource + "（" + repeaterHotkey.Label + " 关闭）"
-                : "连发：关闭（" + repeaterHotkey.Label + " 开启）";
+                ? "连发：开启（" + FormatRepeaterHotkey() + " 关闭）"
+                : "连发：关闭（" + FormatRepeaterHotkey() + " 开启）";
             stripRepeater.ForeColor = status.Enabled
-                ? Color.FromArgb(21, 140, 92) : Color.FromArgb(110, 121, 140);
+                ? Color.FromArgb(21, 140, 92) : Color.FromArgb(125, 140, 165);
             btnAddBinding.Enabled = settings.Current.Bindings.Count < AppSettings.MaxBindings;
             btnRemoveBinding.Enabled = settings.Current.Bindings.Count > 1;
+        }
+
+        private static void ApplyHeaderStatus(
+            Label label,
+            string text,
+            Color foreColor)
+        {
+            if (label.Text != text)
+                label.Text = text;
+            if (label.ForeColor != foreColor)
+                label.ForeColor = foreColor;
+            if (label.BackColor != HeaderColor)
+                label.BackColor = HeaderColor;
         }
 
         private void PostUi(Action action)
@@ -1261,10 +2121,11 @@ namespace Dnfclf
         private static string FormatElapsed(double seconds)
         {
             double safe = SafeNonNegative(seconds);
-            int minutes = (int)(safe / 60.0);
-            double remain = safe - minutes * 60.0;
+            int totalSeconds = (int)Math.Floor(safe);
+            int minutes = totalSeconds / 60;
+            int remainSeconds = totalSeconds % 60;
             return minutes.ToString("00", CultureInfo.InvariantCulture) + ":" +
-                   remain.ToString("00.0", CultureInfo.InvariantCulture);
+                   remainSeconds.ToString("00", CultureInfo.InvariantCulture);
         }
 
         private static double SafeNonNegative(double value)
@@ -1368,8 +2229,12 @@ namespace Dnfclf
             if (cleanedUp)
                 return;
             cleanedUp = true;
+            Application.RemoveMessageFilter(bindingEditFilter);
             Interlocked.Exchange(ref dpsEnabled, 0);
             dpsTimer.Stop();
+            jobTimer.Stop();
+            hotkeyCaptureTimer.Stop();
+            hotkeyFeedbackTimer.Stop();
             overlay.Hide();
             trayIcon.Visible = false;
             trayIcon.DoubleClick -= OnTrayShow;
@@ -1399,6 +2264,12 @@ namespace Dnfclf
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing && bindingEditFilter != null)
+                Application.RemoveMessageFilter(bindingEditFilter);
+            if (disposing && dropdownBoldFont != null)
+                dropdownBoldFont.Dispose();
+            if (disposing && dropdownNormalFont != null)
+                dropdownNormalFont.Dispose();
             base.Dispose(disposing);
             if (disposing && applicationIcon != null)
                 applicationIcon.Dispose();

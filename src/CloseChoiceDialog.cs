@@ -20,7 +20,7 @@ namespace Dnfclf
 
         public CloseChoiceDialog()
         {
-            Text = "DNFCLF";
+            Text = "团团DNFC工具箱";
             Font = new Font("Microsoft YaHei UI", 9f);
             BackColor = Color.FromArgb(244, 247, 251);
             ClientSize = new Size(430, 168);
@@ -32,7 +32,7 @@ namespace Dnfclf
             ShowIcon = false;
 
             Label title = new Label();
-            title.Text = "关闭 DNFCLF";
+            title.Text = "关闭 团团DNFC工具箱";
             title.Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
             title.ForeColor = Color.FromArgb(28, 38, 58);
             title.AutoSize = true;

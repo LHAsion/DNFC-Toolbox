@@ -7,6 +7,12 @@ namespace Dnfclf
     {
         public string KeyCode { get; set; }
         public int IntervalMs { get; set; }
+        public List<int> Jobs { get; set; }
+
+        public BindingConfig()
+        {
+            Jobs = new List<int>();
+        }
     }
 
     public sealed class AppConfig
@@ -14,12 +20,18 @@ namespace Dnfclf
         public bool Enabled { get; set; }
         public bool OverlayEnabled { get; set; }
         public string DpsHotkeyKeyCode { get; set; }
+        public int DpsHotkeyModifiers { get; set; }
+        public string RepeaterHotkeyKeyCode { get; set; }
+        public int RepeaterHotkeyModifiers { get; set; }
         public List<BindingConfig> Bindings { get; set; }
 
         public AppConfig()
         {
             Enabled = true;
             DpsHotkeyKeyCode = "F12";
+            DpsHotkeyModifiers = 0;
+            RepeaterHotkeyKeyCode = "F11";
+            RepeaterHotkeyModifiers = 0;
             Bindings = new List<BindingConfig>();
         }
     }

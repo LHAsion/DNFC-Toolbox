@@ -114,7 +114,8 @@ namespace Dnfclf
                     return true;
                 }
 
-                if ((DateTime.UtcNow - lastSpawnUtc).TotalMilliseconds < 2500)
+                double retryDelayMs = LastWaitingForGame ? 5000 : 2500;
+                if ((DateTime.UtcNow - lastSpawnUtc).TotalMilliseconds < retryDelayMs)
                 {
                     error = lastLaunchError;
                     return backendReachable;
@@ -153,13 +154,22 @@ namespace Dnfclf
 
                 bool builtCache;
                 bool noGame;
+                bool waitingForRole;
                 string warmError;
-                if (!EnsureCacheLocked(CacheTimeoutMs, out builtCache, out noGame, out warmError))
+                if (!EnsureCacheLocked(
+                    CacheTimeoutMs, out builtCache, out noGame, out waitingForRole, out warmError))
                 {
                     if (noGame)
                     {
                         SetWaitingForGame(true);
                         lastLaunchError = "未检测到 DNFC，启动游戏后会自动连接";
+                        error = lastLaunchError;
+                        return backendReachable || ownedAlive;
+                    }
+                    if (waitingForRole)
+                    {
+                        SetWaitingForGame(true);
+                        lastLaunchError = "等待进入角色，进入后自动连接 DPS";
                         error = lastLaunchError;
                         return backendReachable || ownedAlive;
                     }
@@ -360,10 +370,11 @@ namespace Dnfclf
         }
 
         private bool EnsureCacheLocked(
-            int timeoutMs, out bool builtCache, out bool noGame, out string error)
+            int timeoutMs, out bool builtCache, out bool noGame, out bool waitingForRole, out string error)
         {
             builtCache = false;
             noGame = false;
+            waitingForRole = false;
             error = string.Empty;
             StringBuilder stderr = new StringBuilder();
             StringBuilder stdout = new StringBuilder();
@@ -467,6 +478,13 @@ namespace Dnfclf
                     string details = stderr.ToString().Trim();
                     if (string.IsNullOrEmpty(details))
                         details = stdout.ToString().Trim();
+                    if (details.IndexOf("INSTANCES_MISSING|", StringComparison.Ordinal) >= 0 ||
+                        details.IndexOf("CLASSES_MISSING|", StringComparison.Ordinal) >= 0)
+                    {
+                        waitingForRole = true;
+                        error = "等待进入角色，进入后自动连接 DPS";
+                        return false;
+                    }
                     error = FlattenWarmerOutput(details);
                 }
                 if (string.IsNullOrEmpty(error))

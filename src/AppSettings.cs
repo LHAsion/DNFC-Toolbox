@@ -14,6 +14,9 @@ namespace Dnfclf
         public const int MaxBindings = 32;
         public const string DefaultDpsHotkeyCode = "F12";
         public const string DefaultRepeaterHotkeyCode = "F11";
+        public const int HotkeyModCtrl = 1;
+        public const int HotkeyModAlt = 2;
+        public const int HotkeyModShift = 4;
         public const bool DefaultRepeaterEnabled = true;
 
         private readonly string filePath;
@@ -63,6 +66,26 @@ namespace Dnfclf
                 hotkey = KeyCatalog.GetOrDefault(DefaultDpsHotkeyCode);
             }
             result.DpsHotkeyKeyCode = hotkey.Code;
+            int dpsMods = raw == null ? 0 : (raw.DpsHotkeyModifiers & 7);
+            result.DpsHotkeyModifiers = dpsMods;
+
+            KeySpec repeaterKey = null;
+            if (raw == null ||
+                !KeyCatalog.TryGet(raw.RepeaterHotkeyKeyCode, out repeaterKey) ||
+                repeaterKey == null)
+            {
+                repeaterKey = KeyCatalog.GetOrDefault(DefaultRepeaterHotkeyCode);
+            }
+            int repeaterMods = raw == null ? 0 : (raw.RepeaterHotkeyModifiers & 7);
+            if (repeaterMods == dpsMods &&
+                string.Equals(repeaterKey.Code, result.DpsHotkeyKeyCode,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                repeaterKey = KeyCatalog.GetOrDefault(DefaultRepeaterHotkeyCode);
+                repeaterMods = 0;
+            }
+            result.RepeaterHotkeyKeyCode = repeaterKey.Code;
+            result.RepeaterHotkeyModifiers = repeaterMods;
 
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (raw != null && raw.Bindings != null)
@@ -73,16 +96,22 @@ namespace Dnfclf
                         continue;
                     KeySpec spec;
                     if (!KeyCatalog.TryGet(item.KeyCode, out spec) ||
-                        seen.Contains(spec.Code) ||
-                        string.Equals(spec.Code, result.DpsHotkeyKeyCode,
-                            StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(spec.Code, DefaultRepeaterHotkeyCode,
-                            StringComparison.OrdinalIgnoreCase))
+                        (dpsMods == 0 &&
+                         string.Equals(spec.Code, result.DpsHotkeyKeyCode,
+                             StringComparison.OrdinalIgnoreCase)) ||
+                        (repeaterMods == 0 &&
+                         string.Equals(spec.Code, result.RepeaterHotkeyKeyCode,
+                             StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    List<int> normalizedJobs = JobCatalog.NormalizeJobs(item.Jobs);
+                    string signature = spec.Code + "|" + string.Join(",", normalizedJobs);
+                    if (seen.Contains(signature))
                         continue;
                     BindingConfig clean = new BindingConfig();
                     clean.KeyCode = spec.Code;
                     clean.IntervalMs = ClampInterval(item.IntervalMs);
-                    seen.Add(spec.Code);
+                    clean.Jobs = normalizedJobs;
+                    seen.Add(signature);
                     result.Bindings.Add(clean);
                 }
             }
@@ -97,6 +126,20 @@ namespace Dnfclf
             if (result.Bindings.Count == 0)
                 result.Enabled = false;
             return result;
+        }
+
+        public static string FormatHotkey(int modifiers, string keyCode)
+        {
+            KeySpec spec = KeyCatalog.GetOrDefault(keyCode);
+            List<string> parts = new List<string>(4);
+            if ((modifiers & HotkeyModCtrl) != 0)
+                parts.Add("CTRL");
+            if ((modifiers & HotkeyModAlt) != 0)
+                parts.Add("ALT");
+            if ((modifiers & HotkeyModShift) != 0)
+                parts.Add("SHIFT");
+            parts.Add(spec.Label);
+            return string.Join("+", parts);
         }
 
         public static int ClampInterval(int value)
