@@ -78,7 +78,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -OutputDir '.\di
 ### DPS
 
 - 仅使用只读接口（`VirtualQueryEx`、`ReadProcessMemory`）读取战斗统计数据，不写入游戏内存、不修改游戏数据。
-- 构建副本已屏蔽房间怪物列表读取，客户端同时丢弃 `monsterCount`、`hasMonsters` 与 `roomStateKnown`。
 - 通过 `warmer\DnfCacheWarmer.exe` 自动生成并复用类型缓存 `backend-types.json`（绑定当前游戏 PID 与启动时间）。
 - 城镇自动待机隐藏悬浮窗，进入副本自动显示；悬浮窗默认锚定在 `DNFC` 客户区左上角 `(0.3%, 20%)`，仅在游戏画面未被遮挡时显示，拖动后保留自定义位置。
 - 可随时通过自定义热键（默认 `F12`）或按钮开关 DPS 采集，不影响游戏进程或连发功能。
