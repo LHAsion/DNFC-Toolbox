@@ -1,6 +1,6 @@
 # DNFCLF 连发与 DPS 工具
 
-这是按 `无名空岛工具箱 0.2.6` 的实现方式构建的独立 Windows 桌面程序，提供：
+团团DNFC工具箱（v1.0.1）是一个独立的 Windows 桌面程序，提供：
 
 - 全局物理键连发：Raw Input、低级键盘钩子回退、高精度调度、Win32 `SendInput` 扫描码注入；`F11` 全局开关连发。
 - 连发保护：只有 `DNFC` 位于前台时才会注入；普通点按由游戏接收一次，持续按住约 `200ms` 后才开始连发。切换到浏览器、桌面或游戏聊天输入时会停止注入并补发抬起。聊天输入只暂停注入而不关闭连发总开关；关闭聊天后，聊天前仍保持按下的键约 `200ms` 后自动恢复，聊天中才按下的键不会误触发。切到浏览器等非游戏窗口后返回必须重新按键。
@@ -43,7 +43,7 @@ src/
   AppSettings.cs          配置校验和原子保存
   DnfCacheWarmer.cs       并行只读类型预扫描与缓存生成助手
 backend/
-  DnfcLiveDamage.exe      与工具箱 0.2.6 同款的只读 DPS 后端模板
+  DnfcLiveDamage.exe      只读 DPS 采集后端
 app.manifest              requireAdministrator、Per-Monitor DPI、Common Controls 6
 build.ps1                 .NET Framework 4.8 csc 构建脚本
 AGENTS.md                 项目约束、运行路径和当前实现记忆
@@ -80,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ### DPS
 
-`DnfcLiveDamage.exe` 由管理员主程序作为子进程启动，环境变量 `WUMING_BACKEND_CACHE` 指向本程序数据目录。它读取 `DNFC` 游戏进程中的 IL2CPP 战斗统计对象，本身只调用 `VirtualQueryEx` 和 `ReadProcessMemory`，不写游戏内存。
+`DnfcLiveDamage.exe` 由管理员主程序作为子进程启动，并通过环境变量把类型缓存路径指向本程序数据目录。它读取 `DNFC` 游戏进程中的 IL2CPP 战斗统计对象，本身只调用 `VirtualQueryEx` 和 `ReadProcessMemory`，不写游戏内存。
 
 为遵守游戏规则，输出副本在构建时会禁用原后端的 `ReadRoomState`：该方法在访问游戏内存前直接返回，因此不会读取或枚举当前房间的怪物列表。界面中的“怪物数量”固定显示“已屏蔽”，客户端会丢弃后端可能返回的 `monsterCount`、`hasMonsters` 和 `roomStateKnown`。战斗计时不再因房间怪物列表而暂停，但仍使用只读战斗伤害数据计算 DPS。
 
@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - `POST /api/reset`：把当前累计伤害设为新基线，清零有效时间和追踪伤害。
 - `POST /api/shutdown`：程序退出时只关闭由本程序启动的后端。
 
-界面大号 DPS 使用后端给出的全队 `dps`；个人排行直接使用各玩家 `totalDamage`。悬浮窗按玩家累计伤害排序显示前四名。悬浮窗初始位置读取 `DNFC` 客户区的左上角和分辨率，以客户区左上角为原点，水平偏移为宽度的 `0.3%`、纵向偏移为高度的 `20%`；游戏分辨率或窗口位置变化后自动重新锚定，手动拖动后则保留用户位置。该功能针对工具箱 0.2.6 对应的游戏数据结构；游戏更新导致 IL2CPP 类型或偏移变化时，需要同步更新 `DnfcLiveDamage.exe`。
+界面大号 DPS 使用后端给出的全队 `dps`；个人排行直接使用各玩家 `totalDamage`。悬浮窗按玩家累计伤害排序显示前四名。悬浮窗初始位置读取 `DNFC` 客户区的左上角和分辨率，以客户区左上角为原点，水平偏移为宽度的 `0.3%`、纵向偏移为高度的 `20%`；游戏分辨率或窗口位置变化后自动重新锚定，手动拖动后则保留用户位置。该功能针对当前 `DNFC` 客户端的 IL2CPP 游戏数据结构；游戏更新导致类型或偏移变化时，需要同步更新 `DnfcLiveDamage.exe`。
 
 城镇与大厅中，后端状态为 `waiting`、计时为 `idle` 且没有战斗伤害时，DPS 界面与悬浮窗会自动关闭；进入副本并出现 `live`/`active`、运行中计时或有效伤害后，悬浮窗自动恢复。状态探测只使用上述战斗状态字段，不读取房间怪物列表。后端保持轻量运行以检测进入副本，手动按 F12 仍可停用整个自动监控。
 

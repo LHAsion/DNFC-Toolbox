@@ -18,7 +18,7 @@ namespace Dnfclf
 
             bool createdNew;
             using (Mutex instance = new Mutex(
-                true, "Local\\DNFCLF.WumingToolbox.Compatible.RepeaterDps", out createdNew))
+                true, "Local\\DNFC.Toolbox.RepeaterDps", out createdNew))
             {
                 if (!createdNew)
                 {
