@@ -269,13 +269,35 @@ namespace Dnfclf
             strip.Items.Add(stripBackend);
             strip.Items.Add(new ToolStripSeparator());
             strip.Items.Add(stripRepeater);
+            ToolStripStatusLabel stripSpacer = new ToolStripStatusLabel();
+            stripSpacer.Spring = true;
+            strip.Items.Add(stripSpacer);
+
+            ToolStripStatusLabel stripAbout = new ToolStripStatusLabel("关于 / 免责声明");
+            stripAbout.IsLink = true;
+            stripAbout.LinkColor = Color.FromArgb(25, 154, 177);
+            stripAbout.ActiveLinkColor = Color.FromArgb(18, 120, 140);
+            stripAbout.VisitedLinkColor = Color.FromArgb(25, 154, 177);
+            stripAbout.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            stripAbout.Click += OnAboutClick;
+            strip.Items.Add(stripAbout);
+
+            strip.Items.Add(new ToolStripSeparator());
+
             ToolStripStatusLabel stripVersion = new ToolStripStatusLabel("版本 " + AppVersion);
-            stripVersion.Spring = true;
-            stripVersion.TextAlign = ContentAlignment.MiddleRight;
             stripVersion.ForeColor = Color.Black;
             stripVersion.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            stripVersion.Click += OnAboutClick;
             strip.Items.Add(stripVersion);
             return strip;
+        }
+
+        private void OnAboutClick(object sender, EventArgs e)
+        {
+            using (AboutDialog dialog = new AboutDialog(AppVersion))
+            {
+                dialog.ShowDialog(this);
+            }
         }
 
         private Control BuildTabs()
