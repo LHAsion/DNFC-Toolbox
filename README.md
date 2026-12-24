@@ -1,22 +1,23 @@
-# DNFCLF 连发与 DPS 工具
+# 团团DNFC工具箱
 
-团团DNFC工具箱（v1.0.1）是一个独立的 Windows 桌面程序，提供：
+独立 Windows 桌面程序（v1.0.1），提供按职业生效的物理键连发与只读内存 DPS 统计功能：
 
-- 全局物理键连发：Raw Input、低级键盘钩子回退、高精度调度、Win32 `SendInput` 扫描码注入；`F11` 全局开关连发。
-- 连发保护：只有 `DNFC` 位于前台时才会注入；普通点按由游戏接收一次，持续按住约 `200ms` 后才开始连发。切换到浏览器、桌面或游戏聊天输入时会停止注入并补发抬起。聊天输入只暂停注入而不关闭连发总开关；关闭聊天后，聊天前仍保持按下的键约 `200ms` 后自动恢复，聊天中才按下的键不会误触发。切到浏览器等非游戏窗口后返回必须重新按键。
-- 实时 DPS：复用同款 `DnfcLiveDamage.exe` 只读内存后端，显示全队有效时间 DPS、累计伤害、个人排行和透明置顶悬浮窗。
-- 默认启用：每次打开软件后连发默认开启，可在当前会话按 `F11` 关闭；关闭、配置变更、锁屏、休眠和退出时自动补发按键抬起。
-- 托盘运行：主窗口关闭按钮提供退出或最小化到托盘两种选择，隐藏主窗口不会停止连发与 DPS。托盘图标仅在选择“最小化到小图标”后出现，恢复主界面后立即移除。
-- 程序图标：使用项目根目录的 `DNCLF_IC.jpg` 生成 `assets\DNFCLF.ico`，嵌入 `DNFCLF.exe`，并显示在主窗口、任务栏及系统托盘；`warmer\DnfCacheWarmer.exe` 保持默认图标并独立存放。
+- 全局物理键连发：Raw Input、低级键盘钩子回退、高精度调度、Win32 `SendInput` 扫描码注入；支持自定义开启/关闭热键（含 `CTRL`/`ALT`/`SHIFT` 组合键，默认 `F11`）。
+- 按职业生效：只读识别当前角色职业（支持当前开放的 6 个职业多选），可为同一物理键在不同职业下配置不同间隔。
+- 连发保护：只有 `DNFC` 位于前台时才会注入；普通点按由游戏接收一次，持续按住约 `200ms` 后才开始连发。切换到浏览器、桌面或游戏聊天输入时会停止注入并补发抬起；关闭聊天后持续按住的键约 `200ms` 后自动恢复，切出非游戏窗口后返回必须重新按键。
+- 实时 DPS：只读读取战斗统计数据，显示全队有效时间 DPS、累计伤害、个人排行和透明置顶悬浮窗；悬浮窗仅在游戏画面未被遮挡时显示（点桌面或外置聊天栏不会误隐藏）。
+- 管理员启动检测：程序清单使用 `asInvoker`，未以管理员身份启动时会提示“请以管理员方式启动。”并退出。
+- 托盘运行：主窗口关闭按钮提供退出或最小化到托盘两种选择，隐藏主窗口不会停止连发与 DPS。
+- 内置关于与免责声明：右下角“关于 / 免责声明”可查看版本号、MIT 开源协议及免责声明。
 
 ## 使用
 
-1. 运行 `C:\Users\XOS\Desktop\DNFC自制连发工具\DNFCLF.exe`。程序清单要求管理员权限，启动时 Windows 会显示 UAC 提示。
-2. 打开“实时 DPS”页，程序先用 `warmer\DnfCacheWarmer.exe` 只读预扫描并校验当前 DNFC 的类型地址缓存，再启动发布目录中的 `backend\DnfcLiveDamage.exe`，随后每 350 ms 读取本机状态。
-3. 启动后连发默认开启，可在“连发设置”页添加物理键、设置 1–1000 ms 间隔，或按 `F11` 临时关闭/重新开启。绑定键需要保持按住约 `200ms` 才开始连发，短按不会重复输入，切出游戏后也不会连发。
-4. DPS 页右侧提供“关闭 DPS（F12）”/“开启 DPS（F12）”按钮。按 F12 可在开启与关闭之间切换：关闭时会停止采集并隐藏悬浮窗，再按一次 F12 或点击“开启 DPS（F12）”即可恢复。
+1. 将 Release 压缩包完整解压到本地目录，**右键 `DNFCLF.exe` → 以管理员身份运行**。
+2. 打开“实时 DPS”页，程序会自动通过 `warmer\DnfCacheWarmer.exe` 预扫描并校验类型缓存，再启动 `backend\DnfcLiveDamage.exe`，每 350 ms 读取本机状态。
+3. 启动后连发默认开启，可在“连发设置”页添加物理键、设置 `1–1000 ms` 间隔、勾选适用职业或自定义开启/关闭热键（支持组合键，5 秒无输入自动取消，冲突或不可绑定按键红底提示）。
+4. DPS 页同样支持自定义开启/关闭热键（默认 `F12`）与“关闭 DPS”/“开启 DPS”按钮。
 5. 需要浮动排名时，在 DPS 页勾选“显示悬浮窗”；拖动悬浮窗可调整位置。
-6. 点击主窗口关闭按钮会弹出选择框：选择“1. 退出软件”会释放连发、DPS 后端并退出；选择“2. 最小化到小图标”会隐藏主窗口到系统托盘，连发和 DPS 继续运行。双击托盘图标或右键选择“显示主界面”可恢复；托盘右键“退出软件”可直接退出。
+6. 点击主窗口关闭按钮可选择退出软件或最小化到系统托盘（托盘后台运行不停止连发和 DPS）。
 
 配置和 DPS 类型缓存保存在 `%LOCALAPPDATA%\DNFCLF`：
 
@@ -28,25 +29,26 @@
 
 ## 目录
 
-源码项目根目录为 `C:\Users\XOS\Desktop\DNFCLF`，构建产物默认发布到 `C:\Users\XOS\Desktop\DNFC自制连发工具`。项目级约束和长期记忆保存在根目录的 `AGENTS.md`。
-
 ```text
 src/
-  Program.cs              单实例入口
-  MainForm.cs             主界面、DPS 轮询和配置交互
-  RepeaterEngine.cs       连发状态机、调度线程、安全释放
-  NativeInput.cs          Raw Input、WH_KEYBOARD_LL、SendInput
-  KeyCatalog.cs           物理键到 VK/扫描码映射
-  DpsBackendClient.cs     本机 HTTP 客户端和后端进程管理
-  OverlayForm.cs          置顶透明 DPS 悬浮窗
-  KeyCaptureForm.cs       物理键录入窗口
-  AppSettings.cs          配置校验和原子保存
-  DnfCacheWarmer.cs       并行只读类型预扫描与缓存生成助手
+  Program.cs                 单实例入口与管理员权限检测
+  MainForm.cs                主界面、DPS 轮询、热键录入和配置交互
+  AboutDialog.cs             关于与免责声明弹窗
+  JobCatalog.cs              开放职业目录与格式化
+  CurrentJobReader.cs        只读角色职业监听器
+  RepeaterEngine.cs          连发状态机、按职业过滤、调度线程与安全释放
+  RepeaterForegroundGuard.cs 前台窗口与聊天输入检测
+  NativeInput.cs             Raw Input、WH_KEYBOARD_LL、SendInput
+  KeyCatalog.cs              物理键到 VK/扫描码映射
+  DpsBackendClient.cs        本机 HTTP 客户端和后端进程管理
+  OverlayForm.cs             置顶透明 DPS 悬浮窗
+  KeyCaptureForm.cs          物理键录入窗口
+  AppSettings.cs             配置校验和原子保存
+  DnfCacheWarmer.cs          并行只读类型预扫描与缓存生成助手
 backend/
-  DnfcLiveDamage.exe      只读 DPS 采集后端
-app.manifest              requireAdministrator、Per-Monitor DPI、Common Controls 6
-build.ps1                 .NET Framework 4.8 csc 构建脚本
-AGENTS.md                 项目约束、运行路径和当前实现记忆
+  DnfcLiveDamage.exe         只读 DPS 采集后端
+app.manifest                 asInvoker、Per-Monitor DPI、Common Controls 6
+build.ps1                    .NET Framework 4.8 csc 构建脚本
 ```
 
 ## 构建
@@ -54,16 +56,14 @@ AGENTS.md                 项目约束、运行路径和当前实现记忆
 本机不需要安装 .NET SDK；Windows 自带的 .NET Framework 4.8 x64 编译器即可构建：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -OutputDir '.\dist'
 ```
 
-默认输出为：
+构建后会在输出目录生成：
 
-- `C:\Users\XOS\Desktop\DNFC自制连发工具\DNFCLF.exe`
-- `C:\Users\XOS\Desktop\DNFC自制连发工具\warmer\DnfCacheWarmer.exe`
-- `C:\Users\XOS\Desktop\DNFC自制连发工具\backend\DnfcLiveDamage.exe`
-
-如需临时发布到其他目录，可传入参数：`.\build.ps1 -OutputDir '目标目录'`。
+- `DNFCLF.exe`
+- `warmer\DnfCacheWarmer.exe`
+- `backend\DnfcLiveDamage.exe`
 
 ## 实现说明
 
@@ -82,9 +82,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 `DnfcLiveDamage.exe` 由管理员主程序作为子进程启动，并通过环境变量把类型缓存路径指向本程序数据目录。它读取 `DNFC` 游戏进程中的 IL2CPP 战斗统计对象，本身只调用 `VirtualQueryEx` 和 `ReadProcessMemory`，不写游戏内存。
 
-为遵守游戏规则，输出副本在构建时会禁用原后端的 `ReadRoomState`：该方法在访问游戏内存前直接返回，因此不会读取或枚举当前房间的怪物列表。界面中的“怪物数量”固定显示“已屏蔽”，客户端会丢弃后端可能返回的 `monsterCount`、`hasMonsters` 和 `roomStateKnown`。战斗计时不再因房间怪物列表而暂停，但仍使用只读战斗伤害数据计算 DPS。
+为遵守游戏规则，输出副本在构建时会禁用后端的 `ReadRoomState`：该方法在访问游戏内存前直接返回，因此不会读取或枚举当前房间的怪物列表。客户端也会丢弃后端可能返回的 `monsterCount`、`hasMonsters` 和 `roomStateKnown`。战斗计时不再因房间怪物列表而暂停，仅使用只读战斗伤害数据计算 DPS。
 
-原后端首次启动会针对每个类名重复进行全内存扫描，在 6 GB 以上的游戏进程上可能需要数分钟。`DnfCacheWarmer.exe` 使用相同的只读权限和原后端校验函数：
+`DnfCacheWarmer.exe` 使用相同的只读权限并行定位类型与对象实例，并生成绑定当前 DNFC PID 与进程启动时间的 `backend-types.json`：
 
 - 一次扫描匹配全部类名，优先检查实际所在的低地址区；缺少核心项时才回退扫描其余私有内存。
 - 按内存顺序收集类引用并调用原 `LooksLikeNamedClass` 校验，再分段并行查找和校验对象实例。
