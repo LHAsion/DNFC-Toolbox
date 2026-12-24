@@ -23,6 +23,7 @@ namespace Dnfclf
         private readonly DpsBackendClient dpsBackend;
         private readonly System.Windows.Forms.Timer dpsTimer;
         private readonly System.Windows.Forms.Timer jobTimer;
+        private readonly System.Windows.Forms.Timer overlayVisibilityTimer;
         private readonly System.Windows.Forms.Timer hotkeyCaptureTimer;
         private readonly System.Windows.Forms.Timer hotkeyFeedbackTimer;
         private int hotkeyCaptureSecondsLeft;
@@ -59,6 +60,8 @@ namespace Dnfclf
         private readonly Font dropdownNormalFont;
         private string lastPlayerTableSignature = string.Empty;
         private string lastOverlaySignature = string.Empty;
+        private IntPtr cachedGameHwnd;
+        private int cachedGameHwndPid;
         private readonly Icon applicationIcon;
         private readonly NotifyIcon trayIcon;
         private readonly ContextMenuStrip trayMenu;
@@ -104,8 +107,55 @@ namespace Dnfclf
         private bool hiddenToTray;
         private bool committingBindingEdit;
 
+        private const uint GW_HWNDPREV = 3;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int DWMWA_CLOAKED = 14;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINRECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private delegate bool EnumOverlayWindowsProc(IntPtr hWnd, IntPtr lParam);
+
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumOverlayWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out WINRECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
         public MainForm()
         {
@@ -143,6 +193,7 @@ namespace Dnfclf
             trayIcon.Visible = false;
             dpsTimer = new System.Windows.Forms.Timer();
             jobTimer = new System.Windows.Forms.Timer();
+            overlayVisibilityTimer = new System.Windows.Forms.Timer();
             hotkeyCaptureTimer = new System.Windows.Forms.Timer();
             hotkeyFeedbackTimer = new System.Windows.Forms.Timer();
             jobReader = new CurrentJobReader();
@@ -178,6 +229,8 @@ namespace Dnfclf
             dpsTimer.Tick += OnDpsTimerTick;
             jobTimer.Interval = 1000;
             jobTimer.Tick += OnJobTimerTick;
+            overlayVisibilityTimer.Interval = 150;
+            overlayVisibilityTimer.Tick += OnOverlayVisibilityTimerTick;
             hotkeyCaptureTimer.Interval = 1000;
             hotkeyCaptureTimer.Tick += OnHotkeyCaptureTimerTick;
             hotkeyFeedbackTimer.Interval = 1500;
@@ -997,18 +1050,161 @@ namespace Dnfclf
 
         private void UpdateOverlayVisibility(DpsState state)
         {
-            bool show = IsDpsEnabled() &&
+            bool canShow = IsDpsEnabled() &&
                 settings.Current.OverlayEnabled &&
                 DpsModePolicy.IsDungeonActive(state);
-            if (show)
+            if (!canShow)
+            {
+                if (overlayVisibilityTimer.Enabled)
+                    overlayVisibilityTimer.Stop();
+                if (overlay.Visible)
+                    overlay.Hide();
+                return;
+            }
+            if (!overlayVisibilityTimer.Enabled)
+                overlayVisibilityTimer.Start();
+            bool shouldShow = ShouldShowOverlayOverGame(state);
+            if (shouldShow)
             {
                 if (!overlay.Visible)
+                {
+                    UpdateOverlayPlacement(state);
                     overlay.Show();
+                }
             }
             else if (overlay.Visible)
             {
                 overlay.Hide();
             }
+        }
+
+        private void OnOverlayVisibilityTimerTick(object sender, EventArgs e)
+        {
+            UpdateOverlayVisibility(currentState);
+        }
+
+        private bool ShouldShowOverlayOverGame(DpsState state)
+        {
+            int gamePid = state != null ? state.processId : 0;
+            if (gamePid <= 0 && currentCharacter != null)
+                gamePid = currentCharacter.ProcessId;
+            if (gamePid <= 0)
+                return false;
+
+            IntPtr gameHwnd = ResolveGameMainWindow(gamePid);
+            if (gameHwnd == IntPtr.Zero || !IsWindowVisible(gameHwnd) || IsIconic(gameHwnd))
+                return false;
+
+            Rectangle overlayBounds = new Rectangle(overlay.Location, overlay.Size);
+            if (overlayBounds.Width <= 0 || overlayBounds.Height <= 0)
+                return true;
+
+            IntPtr overlayHandle = (!overlay.IsDisposed && overlay.IsHandleCreated)
+                ? overlay.Handle : IntPtr.Zero;
+            IntPtr h = GetWindow(gameHwnd, GW_HWNDPREV);
+            int guard = 0;
+            while (h != IntPtr.Zero && guard < 256)
+            {
+                guard++;
+                if (h != overlayHandle && IsWindowVisible(h) && !IsIconic(h))
+                {
+                    if (!IsIgnoredOverlayBlocker(h, overlayBounds))
+                        return false;
+                }
+                h = GetWindow(h, GW_HWNDPREV);
+            }
+            return true;
+        }
+
+        private IntPtr ResolveGameMainWindow(int gamePid)
+        {
+            if (cachedGameHwndPid == gamePid &&
+                cachedGameHwnd != IntPtr.Zero &&
+                IsWindow(cachedGameHwnd))
+            {
+                uint ownerPid;
+                GetWindowThreadProcessId(cachedGameHwnd, out ownerPid);
+                if (ownerPid == (uint)gamePid)
+                    return cachedGameHwnd;
+            }
+
+            IntPtr bestHandle = IntPtr.Zero;
+            long bestArea = 0;
+            try
+            {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    uint ownerPid;
+                    GetWindowThreadProcessId(hWnd, out ownerPid);
+                    if (ownerPid != (uint)gamePid || !IsWindowVisible(hWnd) || IsIconic(hWnd))
+                        return true;
+                    WINRECT rect;
+                    if (!GetWindowRect(hWnd, out rect))
+                        return true;
+                    long w = Math.Max(0, rect.Right - rect.Left);
+                    long h = Math.Max(0, rect.Bottom - rect.Top);
+                    long area = w * h;
+                    if (area > bestArea)
+                    {
+                        bestArea = area;
+                        bestHandle = hWnd;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch
+            {
+                bestHandle = IntPtr.Zero;
+            }
+
+            cachedGameHwnd = bestHandle;
+            cachedGameHwndPid = bestHandle != IntPtr.Zero ? gamePid : 0;
+            return bestHandle;
+        }
+
+        private static bool IsIgnoredOverlayBlocker(IntPtr hWnd, Rectangle overlayBounds)
+        {
+            int cloaked = 0;
+            try
+            {
+                if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0)
+                    return true;
+            }
+            catch
+            {
+            }
+
+            int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TRANSPARENT) != 0)
+                return true;
+
+            WINRECT r;
+            if (!GetWindowRect(hWnd, out r))
+                return true;
+            int width = r.Right - r.Left;
+            int height = r.Bottom - r.Top;
+            if (width <= 2 || height <= 2)
+                return true;
+
+            Rectangle winRect = new Rectangle(r.Left, r.Top, width, height);
+            if (!winRect.IntersectsWith(overlayBounds))
+                return true;
+
+            // 忽略桌面、任务栏和常见系统覆盖层。
+            System.Text.StringBuilder classBuf = new System.Text.StringBuilder(64);
+            GetClassName(hWnd, classBuf, classBuf.Capacity);
+            string cls = classBuf.ToString();
+            if (cls == "Progman" || cls == "WorkerW" ||
+                cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                cls == "tooltips_class32" || cls == "SysShadow" ||
+                cls == "UAC_InputIndicatorOverlayWnd" ||
+                cls == "MSCTFIME UI" || cls == "IME")
+                return true;
+
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (width < 40 || height < 40))
+                return true;
+
+            return false;
         }
 
         private void UpdatePlayerRows(DpsState state, double teamTotal)
@@ -2255,6 +2451,7 @@ namespace Dnfclf
             Interlocked.Exchange(ref dpsEnabled, 0);
             dpsTimer.Stop();
             jobTimer.Stop();
+            overlayVisibilityTimer.Stop();
             hotkeyCaptureTimer.Stop();
             hotkeyFeedbackTimer.Stop();
             overlay.Hide();
