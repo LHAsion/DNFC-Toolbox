@@ -1,0 +1,6 @@
+# 确保二进制文件不被行尾转换修改（build.ps1 会校验 backend\DnfcLiveDamage.exe 的 SHA256）
+*.exe binary
+*.dll binary
+*.ico binary
+*.jpg binary
+*.png binary
